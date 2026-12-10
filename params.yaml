@@ -1,7 +1,9 @@
-chunk_size: 1024
+chunk_size: 512
+map_scale: 0.25
+world_height: 32.0
 pad_size: 128
 iterations: 512
-fbm_resolution: 4
+fbm_resolution: 2
 fbm_octaves: 6
 fbm_persistence: 0.45
 terrain_scale_vertical: 0.45

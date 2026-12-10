@@ -1,7 +1,12 @@
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) model_col0: vec4<f32>,
+    @location(5) model_col1: vec4<f32>,
+    @location(6) model_col2: vec4<f32>,
+    @location(7) model_col3: vec4<f32>,
 };
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -9,7 +14,12 @@ struct VertexOutput {
 };
 
 @group(0) @binding(0) var<uniform> camera: mat4x4<f32>;
-@group(1) @binding(0) var<uniform> light_direction: vec3<f32>;
+//unused
+// @group(1) @binding(0)
+// var t_diffuse: texture_2d<f32>;
+// @group(1) @binding(1)
+// var s_diffuse: sampler;
+@group(2) @binding(0) var<uniform> light_direction: vec3<f32>;
 
 const DIFFUSE: f32 = 0.2;
 

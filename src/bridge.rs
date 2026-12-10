@@ -7,7 +7,7 @@ use std::{
 };
 
 use glam::Vec2;
-use honeycomb_3d::{Renderer, ShaderConfig, utils::SurfaceError};
+use honeycomb_3d::{Renderer, ShaderConfig};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, KeyEvent, WindowEvent},
@@ -142,7 +142,6 @@ impl ApplicationHandler for App {
                 event_loop,
                 &REQUESTED_FEATURES,
                 Some(&additional_bind_groups),
-                None,
             ));
             let mut renderer = match result {
                 Ok(renderer) => renderer,
@@ -150,7 +149,6 @@ impl ApplicationHandler for App {
                     event_loop,
                     &features,
                     Some(&additional_bind_groups),
-                    None,
                 ))
                 .expect(
                     "Failed to create renderer with features that are supposed to be supported",

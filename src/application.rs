@@ -7,7 +7,7 @@ use winit::{event::ElementState, keyboard::KeyCode};
 use crate::{
     bridge::UPDATE_HZ,
     bridge_data::{Event, SceneState, SharedInputOutput},
-    chunk::{Chunk, WORLD_HEIGHT},
+    chunk::Chunk,
     terraingen::TerrainGenContext,
 };
 
@@ -53,13 +53,21 @@ impl Game {
         let (geometry, indices) = terrain_chunk.to_3d_geometry(&terrain_generator.config);
         println!("{}", indices.len());
 
-        renderer.add_static_object(main_scene, &geometry, &indices);
+        let terrain_material = renderer.add_solid_material(main_scene);
+        let terrain_mesh =
+            renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
+        renderer.add_object_instance(
+            main_scene,
+            terrain_material,
+            terrain_mesh,
+            glam::Mat4::IDENTITY,
+        );
 
         let mut light_direction_buffer = GpuBuffer::new(
             Arc::clone(&gpu_context),
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
         );
-        light_direction_buffer.append(bytemuck::cast_slice(&LIGHT_DIRECTION.to_array()));
+        light_direction_buffer.append(&LIGHT_DIRECTION.to_array());
 
         let entries = &[wgpu::BindGroupEntry {
             binding: 0,
@@ -70,7 +78,7 @@ impl Game {
             }),
         }];
 
-        renderer.add_static_bind_group(entries, 0);
+        renderer.add_bind_group(entries, 0);
         if let Ok(mut rs) = shared_io.render_state.lock() {
             rs.scenes.push(SceneState::new());
         }
@@ -80,7 +88,7 @@ impl Game {
             keyboard_input: [false; NUM_KEYCODES],
             camera_position: Vec3 {
                 x: 0.0,
-                y: WORLD_HEIGHT * 2.0,
+                y: terrain_generator.config.world_height * 2.0,
                 z: -2.0,
             },
             camera_orientation: Quat::IDENTITY,

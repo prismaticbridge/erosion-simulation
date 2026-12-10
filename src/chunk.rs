@@ -8,10 +8,6 @@ use honeycomb_3d::vertex::Vertex;
 
 use crate::terraingen::Config;
 
-//size of each "block" or heightmap pixel
-pub const MAP_SCALE: f32 = 0.25;
-pub const WORLD_HEIGHT: f32 = 32.0;
-const SCALED_WATER_HEIGHT: f32 = WATER_HEIGHT * WORLD_HEIGHT;
 const ALPHA_SCALE_FACTOR: f32 = 4.0;
 
 pub struct Chunk {
@@ -94,6 +90,7 @@ impl Chunk {
     }
     //returns (vertices, indices, normals)
     pub fn to_3d_geometry(&self, config: &Config) -> (Vec<Vertex>, Vec<u32>) {
+        let scaled_water_height = WATER_HEIGHT * config.world_height;
         let chunk_size = config.chunk_size;
         let mut geometry = Vec::<Vertex>::with_capacity((chunk_size * chunk_size) as usize);
         let mut indices =
@@ -109,11 +106,12 @@ impl Chunk {
             for x in 0..chk_sz_i32 {
                 geometry.push(Vertex {
                     position: [
-                        ((x - chk_sz_i32 / 2 + offset_x) as f32) * MAP_SCALE,
-                        self.heightmap[(y * chk_sz_i32 + x) as usize] * WORLD_HEIGHT,
-                        ((y - chk_sz_i32 / 2 + offset_y) as f32) * MAP_SCALE,
+                        ((x - chk_sz_i32 / 2 + offset_x) as f32) * config.map_scale,
+                        self.heightmap[(y * chk_sz_i32 + x) as usize] * config.world_height,
+                        ((y - chk_sz_i32 / 2 + offset_y) as f32) * config.map_scale,
                     ],
                     color: map_to_color(self.heightmap[(y * chk_sz_i32 + x) as usize]),
+                    uv: [0.0, 0.0],          // for solid colors
                     normal: [0.0, 0.0, 0.0], // set these later
                 });
             }
@@ -159,10 +157,10 @@ impl Chunk {
                     [bottomright, topright, bottomleft],
                 ];
 
-                if topleft_v.y <= SCALED_WATER_HEIGHT
-                    || topright_v.y <= SCALED_WATER_HEIGHT
-                    || bottomleft_v.y <= SCALED_WATER_HEIGHT
-                    || bottomright_v.y <= SCALED_WATER_HEIGHT
+                if topleft_v.y <= scaled_water_height
+                    || topright_v.y <= scaled_water_height
+                    || bottomleft_v.y <= scaled_water_height
+                    || bottomright_v.y <= scaled_water_height
                 {
                     for triangle in triangles {
                         for i in triangle {
@@ -175,12 +173,13 @@ impl Chunk {
                                     geometry.push(Vertex {
                                         position: [
                                             ((x as i32 - chk_sz_i32 / 2 + offset_x) as f32)
-                                                * MAP_SCALE,
-                                            SCALED_WATER_HEIGHT,
+                                                * config.map_scale,
+                                            scaled_water_height,
                                             ((y as i32 - chk_sz_i32 / 2 + offset_y) as f32)
-                                                * MAP_SCALE,
+                                                * config.map_scale,
                                         ],
                                         normal: [0.0, 1.0, 0.0],
+                                        uv: [0.0, 0.0],
                                         color: [0.0, 0.0, 1.0, alpha],
                                     });
 

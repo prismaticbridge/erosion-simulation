@@ -37,7 +37,7 @@ Here is the general architecture of honeycomb, the rendering engine:
 
 - Renderer: contains the device and queue, camera, surface, window, render pipelines and bind groups, the depth texture, and a list of scenes
 - Only one scene is active at once
-- Each scene contains a static geometry buffer and a list of materials
-- Every frame, the active scene's static geometry is rendered, and then each material's meshes are rendered
+- Each scene contains a list of materials to be rendered
+- Every frame, each material's meshes are rendered for the active scene
 - Each material contains a bind group and texture, a vertex and index buffer, and a list of meshes. A mesh is unique geometry, but all meshes points are stored in the materials vertex buffer
 - Each "mesh" contains an instance buffer, which is essentially a list of model transformations. These are rendered using an instanced draw call.

@@ -15,6 +15,8 @@ const WORKGROUP_SIZE: u32 = 16;
 #[derive(Deserialize)]
 pub struct Config {
     pub chunk_size: u32,
+    pub map_scale: f32,
+    pub world_height: f32,
     pub pad_size: u32,
     pub iterations: u32,
     pub fbm_resolution: u32,
