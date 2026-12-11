@@ -47,6 +47,9 @@ impl Game {
         //     rs.scenes.push(SceneState::new());
         // }
         let gpu_context = renderer.get_gpu_context();
+        if let Err(e) = renderer.set_skybox("sky.png") {
+            eprintln!("Failed to load skybox resources/sky.png: {e}");
+        }
         let mut terrain_generator = TerrainGenContext::new(Arc::clone(&gpu_context));
         let chunk_heightmap = terrain_generator.run_chunk_generation(None, (0, 0));
         let terrain_chunk = Chunk::new(chunk_heightmap, 0, 0);

@@ -88,7 +88,6 @@ impl Chunk {
     pub fn new(heightmap: Vec<f32>, x: i32, y: i32) -> Self {
         Self { x, y, heightmap }
     }
-    //returns (vertices, indices, normals)
     pub fn to_3d_geometry(&self, config: &Config) -> (Vec<Vertex>, Vec<u32>) {
         let scaled_water_height = WATER_HEIGHT * config.world_height;
         let chunk_size = config.chunk_size;
