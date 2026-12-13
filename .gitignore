@@ -5,3 +5,6 @@ __pycache__
 # debug images
 /heightmaps
 *.png
+# perf stuff
+perf.data
+flamegraph.svg

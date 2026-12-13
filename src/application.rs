@@ -7,8 +7,9 @@ use winit::{event::ElementState, keyboard::KeyCode};
 use crate::{
     bridge::UPDATE_HZ,
     bridge_data::{Event, SceneState, SharedInputOutput},
-    chunk::Chunk,
+    map::Map,
     terraingen::TerrainGenContext,
+    utils::CONFIG,
 };
 
 //this is an upper bound
@@ -50,22 +51,28 @@ impl Game {
         if let Err(e) = renderer.set_skybox("sky.png") {
             eprintln!("Failed to load skybox resources/sky.png: {e}");
         }
-        let mut terrain_generator = TerrainGenContext::new(Arc::clone(&gpu_context));
-        let chunk_heightmap = terrain_generator.run_chunk_generation(None, (0, 0));
-        let terrain_chunk = Chunk::new(chunk_heightmap, 0, 0);
-        let (geometry, indices) = terrain_chunk.to_3d_geometry(&terrain_generator.config);
-        println!("{}", indices.len());
-
+        let terrain_generator = TerrainGenContext::new(Arc::clone(&gpu_context));
+        let mut map = Map::new(Arc::clone(&gpu_context));
         let terrain_material = renderer.add_solid_material(main_scene);
-        let terrain_mesh =
-            renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
-        renderer.add_object_instance(
-            main_scene,
-            terrain_material,
-            terrain_mesh,
-            glam::Mat4::IDENTITY,
-        );
-
+        for x in -1..1 {
+            for y in -1..1 {
+                map.generate_chunk(x, y);
+                let (geometry, indices) = map.create_chunk_3d_geometry(x, y);
+                println!(
+                    "geometry len: {}, indices len: {}",
+                    geometry.len(),
+                    indices.len()
+                );
+                let terrain_mesh =
+                    renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
+                renderer.add_object_instance(
+                    main_scene,
+                    terrain_material,
+                    terrain_mesh,
+                    glam::Mat4::IDENTITY,
+                );
+            }
+        }
         let mut light_direction_buffer = GpuBuffer::new(
             Arc::clone(&gpu_context),
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
@@ -91,7 +98,7 @@ impl Game {
             keyboard_input: [false; NUM_KEYCODES],
             camera_position: Vec3 {
                 x: 0.0,
-                y: terrain_generator.config.world_height * 2.0,
+                y: CONFIG.world_height * 2.0,
                 z: -2.0,
             },
             camera_orientation: Quat::IDENTITY,

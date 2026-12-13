@@ -21,6 +21,11 @@ const SPIKE_LIMIT: f32 = 0.001;
 //convolution kernels
 const SOBEL_KERNEL = vec3f(1.0, 2.0, 1.0);
 
+//whether to relax erosion around edges
+const EROSION_EDGE_RELAX = true;
+const PAD_SIZE = 128;
+const CHUNK_SIZE = 512;
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = textureDimensions(heightmap);
@@ -116,6 +121,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // delta = max(-max(delta_h, 0.0), delta);
     delta = clamp(delta, min(-SPIKE_LIMIT, -delta_h), max(SPIKE_LIMIT, -delta_h));
+
+    // compute edge relaxation if the setting is enabled
+    let coords_center = abs(coords - CHUNK_SIZE / 2 - PAD_SIZE);
+    let pad_offset = max(vec2i(0), coords_center - CHUNK_SIZE / 2 + PAD_SIZE);
+    let relax_pad_constraint = 1.0 - f32(max(pad_offset.x, pad_offset.y)) / (2 * PAD_SIZE);
+    let erosion_rate = select(1.0, relax_pad_constraint, EROSION_EDGE_RELAX);
+    delta = delta * erosion_rate;
 
     // let new_height = delta + height_here - water_sediment_here.r * WATER_HEIGHT_FACTOR;
     let new_height = delta + height_here;

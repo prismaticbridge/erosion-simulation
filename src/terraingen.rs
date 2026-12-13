@@ -1,42 +1,18 @@
-use std::{
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
+use std::sync::Arc;
 
 use bytemuck::NoUninit;
 use honeycomb_3d::GpuContext;
 use image::ImageBuffer;
 use noise::{NoiseFn, Perlin};
-use serde::Deserialize;
 use wgpu::{ShaderModuleDescriptor, SubmissionIndex};
 
+use crate::{
+    map::{CHUNK_SIZE, PAD_SIZE},
+    utils::{CONFIG, Config, SHADER_DIRECTORY},
+};
+
 const WORKGROUP_SIZE: u32 = 16;
-
-#[derive(Deserialize)]
-pub struct Config {
-    pub chunk_size: u32,
-    pub map_scale: f32,
-    pub world_height: f32,
-    pub pad_size: u32,
-    pub iterations: u32,
-    pub fbm_resolution: u32,
-    pub fbm_octaves: u32,
-    pub fbm_persistence: f64,
-    pub terrain_scale_vertical: f64,
-    pub terrain_height_offset: f64,
-    pub save_intermediate_images: bool,
-}
-
-const SHADER_DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        PathBuf::from(manifest_dir).join("shaders")
-    } else {
-        // Fallback for standalone release distributions outside of cargo
-        let mut exe_path = std::env::current_exe().expect("Error: failed to get exe path");
-        exe_path.push("shaders");
-        exe_path
-    }
-});
+pub const EROSION_REGION_SIZE: usize = CHUNK_SIZE + PAD_SIZE * 2;
 
 pub struct TerrainGenContext {
     // These are GPU objects required for chunk generation
@@ -61,8 +37,6 @@ pub struct TerrainGenContext {
 
     // water_sediment_index: u8,
     texture_size: wgpu::Extent3d,
-
-    pub config: Config,
 }
 
 fn create_2d_texture(
@@ -81,6 +55,7 @@ fn create_2d_texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -148,7 +123,7 @@ fn read_to_cpu(
     buffer: &wgpu::Buffer,
     cpu_dest: &mut Vec<u8>,
     device: &wgpu::Device,
-    submission_index: SubmissionIndex,
+    submission_index: Option<SubmissionIndex>,
     dimensions: &LayoutDimensions,
 ) {
     let slice = buffer.slice(..);
@@ -159,7 +134,7 @@ fn read_to_cpu(
 
     let _ = device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission_index),
+            submission_index: submission_index,
             timeout: None,
         })
         .inspect_err(|e| eprintln!("Failed to poll device: {e}"));
@@ -185,7 +160,14 @@ pub fn save_heightmap(
 ) {
     let layout_dimensions = get_layout_dimensions(&texture);
     // allocate a buffer of the correct size
-    let mut temp_buffer = gpu.device.create_buffer(&wgpu::wgt::BufferDescriptor {
+    // let mut temp_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    //     label: None,
+    //     size: layout_dimensions.buffer_size as u64,
+    //     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    //     mapped_at_creation: false,
+    // });
+
+    let mut temp_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: layout_dimensions.buffer_size as u64,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -197,7 +179,7 @@ pub fn save_heightmap(
         (layout_dimensions.width * layout_dimensions.height * layout_dimensions.bytes_per_pixel)
             as usize,
     );
-    let submission_index = gpu.queue.submit(Some(encoder.finish()));
+    let submission_index = gpu.queue.submit([encoder.finish()]);
     read_to_cpu(
         &mut temp_buffer,
         &mut output_data,
@@ -360,36 +342,44 @@ pub fn create_noise_map(size: wgpu::Extent3d, blur_radius: u32) -> Vec<f32> {
 }
 
 /// Generates an initial heightmap using Fractional Brownian Motion
+/// Modifies input in-place
 pub fn generate_chunkable_fbm(
-    shape: (u32, u32),
-    base_res: (u32, u32),
-    octaves: u32,
-    persistence: f64,
-    offset: (i32, i32),
-) -> Vec<f64> {
-    let mut total = vec![0.0; (shape.0 * shape.1) as usize];
-    let mut amplitude = 1.0;
+    input: &mut [f32],
+    config: &Config,
+    seed: u32,
+    start: (i32, i32),
+    end: (i32, i32),
+    chunk_number: (i32, i32),
+) {
+    let base_res = (config.fbm_resolution, config.fbm_resolution);
+    let octaves = config.fbm_octaves;
+    let persistence = config.fbm_persistence;
+    let shape = ((end.0 - start.0) as u32, (end.1 - start.1) as u32);
+    let mut amplitude = config.terrain_scale_vertical;
     // let mut total_amplitude = 0.0;
     let mut freq_mult = 1;
 
-    let seed: u32 = rand::random();
     let perlin = Perlin::new(seed);
+
+    let offset = (
+        chunk_number.0 * CHUNK_SIZE as i32,
+        chunk_number.1 * CHUNK_SIZE as i32,
+    );
 
     for _ in 0..octaves {
         let res = (base_res.0 * freq_mult, base_res.1 * freq_mult);
 
         // check that axes are divisible by resolution
         if shape.0 % res.0 == 0 && shape.1 % res.1 == 0 {
-            for y in 0..shape.0 {
-                for x in 0..shape.1 {
+            for y in start.1..end.1 {
+                for x in start.0..end.0 {
                     // Map coordinates to the frequency resolution scale
-                    let nx = ((x as i32 + offset.0) as f64 / shape.1 as f64) * res.1 as f64;
-                    let ny = ((y as i32 + offset.1) as f64 / shape.0 as f64) * res.0 as f64;
+                    let nx = ((x + offset.0) as f64 / shape.0 as f64) * res.0 as f64;
+                    let ny = ((y + offset.1) as f64 / shape.1 as f64) * res.1 as f64;
                     let val = perlin.get([nx, ny]);
 
-                    let idx = (y * shape.1 + x) as usize;
-                    //graphics card needs f32
-                    total[idx] += val * amplitude;
+                    let idx = (y * shape.0 as i32 + x) as usize;
+                    input[idx] += (val * amplitude) as f32;
                 }
             }
             // total_amplitude += amplitude;
@@ -399,25 +389,21 @@ pub fn generate_chunkable_fbm(
         freq_mult *= 2;
     }
 
-    // Normalize by total amplitude
-    // if total_amplitude > 0.0 {
-    //     for val in total.iter_mut() {
-    //         *val /= total_amplitude as f32;
-    //     }
-    // }
-
-    total
+    // remap height values according to height offset
+    // vertical scale already applied in the loop, just need to apply offset
+    for y in start.1..end.1 {
+        for x in start.0..end.0 {
+            let idx = (y * shape.0 as i32 + x) as usize;
+            input[idx] += config.terrain_height_offset;
+        }
+    }
 }
 
 impl TerrainGenContext {
     pub fn new(gpu: Arc<GpuContext>) -> Self {
-        let config_str =
-            std::fs::read_to_string("params.yaml").expect("Failed to read params file");
-        let config: Config = noyalib::from_str(&config_str).expect("Failed to parse params file");
-
         let texture_size = wgpu::Extent3d {
-            width: config.chunk_size,
-            height: config.chunk_size,
+            width: EROSION_REGION_SIZE as u32,
+            height: EROSION_REGION_SIZE as u32,
             depth_or_array_layers: 1,
         };
 
@@ -943,7 +929,6 @@ impl TerrainGenContext {
             temp_buffer: None,
             gpu,
             texture_size,
-            config,
         }
     }
 
@@ -959,20 +944,9 @@ impl TerrainGenContext {
     pub fn run_chunk_generation(
         &mut self,
         encoder: Option<wgpu::CommandEncoder>,
-        offset: (i32, i32),
+        initial_heightmap: Vec<f32>,
     ) -> Vec<f32> {
-        let initial_heightmap: Vec<f32> = generate_chunkable_fbm(
-            (self.config.chunk_size, self.config.chunk_size),
-            (self.config.fbm_resolution, self.config.fbm_resolution),
-            self.config.fbm_octaves,
-            self.config.fbm_persistence,
-            offset,
-        )
-        .iter()
-        .map(|h| {
-            (h * self.config.terrain_scale_vertical + self.config.terrain_height_offset) as f32
-        })
-        .collect();
+        assert!(initial_heightmap.len() == EROSION_REGION_SIZE * EROSION_REGION_SIZE);
         let layout_dimensions = get_layout_dimensions(&self.heightmap_textures[0]);
         upload_to_texture(
             &mut self.heightmap_textures[0],
@@ -1007,7 +981,7 @@ impl TerrainGenContext {
             Some(&self.water_sediment_bind_groups[water_sediment_index]),
             &[],
         );
-        for i in 0..self.config.iterations {
+        for i in 0..CONFIG.iterations {
             //accumulate flips water/sediment textures
             pass.set_pipeline(&self.accumulate_pipeline);
             pass.dispatch_workgroups(workgroup_dispatch_counts.0, workgroup_dispatch_counts.1, 1);
@@ -1049,7 +1023,7 @@ impl TerrainGenContext {
             // heightmap_index = 1 - heightmap_index;
             // pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
 
-            if self.config.save_intermediate_images && (i % 16 == 0 || i >= 1000) {
+            if CONFIG.save_intermediate_images && (i % 16 == 0 || i >= 1000) {
                 drop(pass);
                 let filename = format!("/tmp/heightmaps/heightmap_{:04}.png", i);
                 save_heightmap(
