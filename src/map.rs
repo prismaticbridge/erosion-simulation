@@ -1,4 +1,4 @@
-use std::{collections::HashMap, iter::zip, num::NonZeroU32, sync::Arc};
+use std::{collections::HashMap, iter::zip, num::NonZeroU32, sync::Arc, time::Instant};
 
 use glam::Vec3;
 use honeycomb_3d::{GpuContext, vertex::Vertex};
@@ -11,8 +11,8 @@ use crate::{
 
 const ALPHA_SCALE_FACTOR: f32 = 4.0;
 const WATER_HEIGHT: f32 = 0.2;
-pub const PAD_SIZE: usize = 128;
-pub const CHUNK_SIZE: usize = 512;
+pub const PAD_SIZE: usize = 64;
+pub const CHUNK_SIZE: usize = 256;
 
 pub struct Map {
     chunk_map: HashMap<(i32, i32), Chunk>,
@@ -116,8 +116,6 @@ impl Map {
                         &mut new_heightmap,
                         &CONFIG,
                         self.random_seed,
-                        (0, 0),
-                        (CHUNK_SIZE as i32, CHUNK_SIZE as i32),
                         (x + reg_x, y + reg_y),
                     );
                     let new_chunk = Chunk::new(new_heightmap);
@@ -129,8 +127,8 @@ impl Map {
                 region.src_origin.1..region.src_origin.1 + region.size.1,
                 region.dst_origin.1..region.dst_origin.1 + region.size.1,
             ) {
-                let read_idx = read_row * CHUNK_SIZE;
-                let write_idx = write_row * EROSION_REGION_SIZE;
+                let read_idx = read_row * CHUNK_SIZE + region.src_origin.0;
+                let write_idx = write_row * EROSION_REGION_SIZE + region.dst_origin.0;
                 heightmap[write_idx..write_idx + region.size.0]
                     .copy_from_slice(&chunk.heightmap[read_idx..read_idx + region.size.0]);
             }
@@ -153,8 +151,8 @@ impl Map {
                 region.src_origin.1..region.src_origin.1 + region.size.1,
                 region.dst_origin.1..region.dst_origin.1 + region.size.1,
             ) {
-                let write_idx = write_row * CHUNK_SIZE;
-                let read_idx = read_row * EROSION_REGION_SIZE;
+                let write_idx = write_row * CHUNK_SIZE + region.src_origin.0;
+                let read_idx = read_row * EROSION_REGION_SIZE + region.dst_origin.0;
                 chunk.heightmap[write_idx..write_idx + region.size.0]
                     .copy_from_slice(&final_heightmap[read_idx..read_idx + region.size.0]);
             }
@@ -174,20 +172,39 @@ impl Map {
     }
 
     pub fn create_chunk_3d_geometry(&self, chunk_x: i32, chunk_y: i32) -> (Vec<Vertex>, Vec<u32>) {
+        let time_start = Instant::now();
         let scaled_water_height = WATER_HEIGHT * CONFIG.world_height;
         let chunk_points = CHUNK_SIZE as i32 + 1; // n triangles wide -> n+1 points
         let mut geometry = Vec::<Vertex>::with_capacity((chunk_points * chunk_points) as usize);
+        //chunk_size * chunk_size quads, each of which is 6 vertex pointers
         let mut indices = Vec::<u32>::with_capacity((CHUNK_SIZE * CHUNK_SIZE * 6) as usize);
 
-        let offset_x = chunk_x * CHUNK_SIZE as i32;
-        let offset_y = chunk_y * CHUNK_SIZE as i32;
+        let chunk_size_i32 = CHUNK_SIZE as i32;
+        let offset_x = chunk_x * chunk_size_i32;
+        let offset_y = chunk_y * chunk_size_i32;
+
+        //optimization: ~99.6% of the geometry is stored in a single chunk
+        //so look it up once at the start to avoid constant hashmap overhead
+        let Some(main_chunk) = self.chunk_map.get(&(chunk_x, chunk_y)) else {
+            panic!("Heightmap for chunk at {chunk_x}, {chunk_y} does not exist!");
+        };
+        let get_height_fast = |xpos, ypos| {
+            if xpos - offset_x < chunk_size_i32 && ypos - offset_y < chunk_size_i32 {
+                Some(
+                    main_chunk.heightmap
+                        [((ypos - offset_y) * chunk_size_i32 + xpos - offset_x) as usize],
+                )
+            } else {
+                self.get_height(xpos, ypos)
+            }
+        };
 
         //build geometry
         //this is confusing! x and y are texture indices
         //but the camera projection uses x and z as horizontal axes
         for y in 0..chunk_points {
             for x in 0..chunk_points {
-                let Some(height) = self.get_height(x + offset_x, y + offset_y) else {
+                let Some(height) = get_height_fast(x + offset_x, y + offset_y) else {
                     continue;
                 };
                 geometry.push(Vertex {
@@ -209,8 +226,8 @@ impl Map {
 
         //build triangles
         //chunk size + 1 points, but chunk size triangle quads
-        for y in 0..CHUNK_SIZE as i32 {
-            for x in 0..CHUNK_SIZE as i32 {
+        for y in 0..chunk_size_i32 {
+            for x in 0..chunk_size_i32 {
                 let topleft = y * chunk_points + x;
                 let topright = y * chunk_points + x + 1;
                 let bottomleft = (y + 1) * chunk_points + x;
@@ -238,21 +255,19 @@ impl Map {
                             match vertex_ptr {
                                 None => {
                                     let (vertex_x, vertex_y) = (
-                                        i % chunk_points + chunk_x * CHUNK_SIZE as i32,
-                                        i / chunk_points + chunk_y * CHUNK_SIZE as i32,
+                                        i % chunk_points + chunk_x * chunk_size_i32,
+                                        i / chunk_points + chunk_y * chunk_size_i32,
                                     );
-                                    let Some(height) = self.get_height(vertex_x, vertex_y) else {
+                                    let Some(height) = get_height_fast(vertex_x, vertex_y) else {
                                         break;
                                     };
                                     let alpha = (WATER_HEIGHT - height) * ALPHA_SCALE_FACTOR;
                                     let index = geometry.len() as u32;
                                     geometry.push(Vertex {
                                         position: [
-                                            ((x as i32 - CHUNK_SIZE as i32 / 2 + offset_x) as f32)
-                                                * CONFIG.map_scale,
+                                            ((x as i32 + offset_x) as f32) * CONFIG.map_scale,
                                             scaled_water_height,
-                                            ((y as i32 - CHUNK_SIZE as i32 / 2 + offset_y) as f32)
-                                                * CONFIG.map_scale,
+                                            ((y as i32 + offset_y) as f32) * CONFIG.map_scale,
                                         ],
                                         normal: [0.0, 1.0, 0.0],
                                         uv: [0.0, 0.0],
@@ -323,6 +338,8 @@ impl Map {
         //    );
         //    i += 3;
         //}
+
+        println!("Build mesh time elapsed: {:?}", time_start.elapsed());
 
         return (geometry, indices);
     }

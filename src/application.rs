@@ -54,25 +54,21 @@ impl Game {
         let terrain_generator = TerrainGenContext::new(Arc::clone(&gpu_context));
         let mut map = Map::new(Arc::clone(&gpu_context));
         let terrain_material = renderer.add_solid_material(main_scene);
-        for x in -1..1 {
-            for y in -1..1 {
-                map.generate_chunk(x, y);
-                let (geometry, indices) = map.create_chunk_3d_geometry(x, y);
-                println!(
-                    "geometry len: {}, indices len: {}",
-                    geometry.len(),
-                    indices.len()
-                );
-                let terrain_mesh =
-                    renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
-                renderer.add_object_instance(
-                    main_scene,
-                    terrain_material,
-                    terrain_mesh,
-                    glam::Mat4::IDENTITY,
-                );
-            }
-        }
+        map.generate_chunk(0, 0);
+        let (geometry, indices) = map.create_chunk_3d_geometry(0, 0);
+        println!(
+            "geometry len: {}, indices len: {}",
+            geometry.len(),
+            indices.len()
+        );
+        let terrain_mesh =
+            renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
+        renderer.add_object_instance(
+            main_scene,
+            terrain_material,
+            terrain_mesh,
+            glam::Mat4::IDENTITY,
+        );
         let mut light_direction_buffer = GpuBuffer::new(
             Arc::clone(&gpu_context),
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,

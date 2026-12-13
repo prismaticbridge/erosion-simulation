@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use bytemuck::NoUninit;
 use honeycomb_3d::GpuContext;
@@ -347,14 +347,11 @@ pub fn generate_chunkable_fbm(
     input: &mut [f32],
     config: &Config,
     seed: u32,
-    start: (i32, i32),
-    end: (i32, i32),
     chunk_number: (i32, i32),
 ) {
     let base_res = (config.fbm_resolution, config.fbm_resolution);
     let octaves = config.fbm_octaves;
     let persistence = config.fbm_persistence;
-    let shape = ((end.0 - start.0) as u32, (end.1 - start.1) as u32);
     let mut amplitude = config.terrain_scale_vertical;
     // let mut total_amplitude = 0.0;
     let mut freq_mult = 1;
@@ -370,15 +367,15 @@ pub fn generate_chunkable_fbm(
         let res = (base_res.0 * freq_mult, base_res.1 * freq_mult);
 
         // check that axes are divisible by resolution
-        if shape.0 % res.0 == 0 && shape.1 % res.1 == 0 {
-            for y in start.1..end.1 {
-                for x in start.0..end.0 {
+        if CHUNK_SIZE as u32 % res.0 == 0 && CHUNK_SIZE as u32 % res.1 == 0 {
+            for y in 0..CHUNK_SIZE as i32 {
+                for x in 0..CHUNK_SIZE as i32 {
                     // Map coordinates to the frequency resolution scale
-                    let nx = ((x + offset.0) as f64 / shape.0 as f64) * res.0 as f64;
-                    let ny = ((y + offset.1) as f64 / shape.1 as f64) * res.1 as f64;
+                    let nx = ((x + offset.0) as f64 / CHUNK_SIZE as f64) * res.0 as f64;
+                    let ny = ((y + offset.1) as f64 / CHUNK_SIZE as f64) * res.1 as f64;
                     let val = perlin.get([nx, ny]);
 
-                    let idx = (y * shape.0 as i32 + x) as usize;
+                    let idx = (y * CHUNK_SIZE as i32 + x) as usize;
                     input[idx] += (val * amplitude) as f32;
                 }
             }
@@ -391,9 +388,9 @@ pub fn generate_chunkable_fbm(
 
     // remap height values according to height offset
     // vertical scale already applied in the loop, just need to apply offset
-    for y in start.1..end.1 {
-        for x in start.0..end.0 {
-            let idx = (y * shape.0 as i32 + x) as usize;
+    for y in 0..CHUNK_SIZE as i32 {
+        for x in 0..CHUNK_SIZE as i32 {
+            let idx = (y * CHUNK_SIZE as i32 + x) as usize;
             input[idx] += config.terrain_height_offset;
         }
     }
@@ -947,6 +944,9 @@ impl TerrainGenContext {
         initial_heightmap: Vec<f32>,
     ) -> Vec<f32> {
         assert!(initial_heightmap.len() == EROSION_REGION_SIZE * EROSION_REGION_SIZE);
+        println!("Starting setup for erosion");
+        let time_start = Instant::now();
+
         let layout_dimensions = get_layout_dimensions(&self.heightmap_textures[0]);
         upload_to_texture(
             &mut self.heightmap_textures[0],
@@ -954,6 +954,7 @@ impl TerrainGenContext {
             &self.gpu,
             layout_dimensions,
         );
+        println!("Uploaded to GPU. elapsed: {:?}", time_start.elapsed());
         let min = initial_heightmap
             .iter()
             .copied()
@@ -980,6 +981,10 @@ impl TerrainGenContext {
             3,
             Some(&self.water_sediment_bind_groups[water_sediment_index]),
             &[],
+        );
+        println!(
+            "Setup finished, running erosion. Elapsed: {:?}",
+            time_start.elapsed()
         );
         for i in 0..CONFIG.iterations {
             //accumulate flips water/sediment textures
@@ -1051,6 +1056,11 @@ impl TerrainGenContext {
             }
         }
 
+        println!(
+            "Erosion finished, copying to cpu. Elapsed: {:?}",
+            time_start.elapsed()
+        );
+
         //get last written heightmap
         //after the erosion flip, heightmap_index is the texture the last
         //erosion pass wrote to; do not flip again or we read the previous frame
@@ -1103,19 +1113,20 @@ impl TerrainGenContext {
             .copied()
             .fold(f32::NEG_INFINITY, f32::max);
         println!("final heightmap min: {min}, max: {max}");
+        println!("Heightmap copied to cpu after {:?}", time_start.elapsed());
 
-        //         let mut img: ImageBuffer<image::Luma<u16>, Vec<u16>> =
-        //             ImageBuffer::new(layout_dimensions.width, layout_dimensions.height);
-        //
-        //         for (x, y, pixel) in img.enumerate_pixels_mut() {
-        //             let val_f32 = output_floats[(y * layout_dimensions.width + x) as usize];
-        //             let val_u16 = (val_f32.clamp(0.0, 1.0) * 65535.0) as u16;
-        //
-        //             *pixel = image::Luma([val_u16]);
-        //         }
-        //
-        //         img.save("final_heightmap.png")
-        //             .expect("Failed to save heightmap");
+        let mut img: ImageBuffer<image::Luma<u16>, Vec<u16>> =
+            ImageBuffer::new(layout_dimensions.width, layout_dimensions.height);
+
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let val_f32 = output_floats[(y * layout_dimensions.width + x) as usize];
+            let val_u16 = (val_f32.clamp(0.0, 1.0) * 65535.0) as u16;
+
+            *pixel = image::Luma([val_u16]);
+        }
+
+        img.save("final_heightmap.png")
+            .expect("Failed to save heightmap");
 
         return output_floats;
     }

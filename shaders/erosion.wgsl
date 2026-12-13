@@ -23,8 +23,8 @@ const SOBEL_KERNEL = vec3f(1.0, 2.0, 1.0);
 
 //whether to relax erosion around edges
 const EROSION_EDGE_RELAX = true;
-const PAD_SIZE = 128;
-const CHUNK_SIZE = 512;
+const PAD_SIZE = 64;
+const CHUNK_SIZE = 256;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -84,8 +84,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     textureStore(sobel_gradients, coords, vec4f(sobel_normalized, 0.0, 1.0));
 
-    // Offset coordinates by gradient and get delta h.
-    // textureSample needs normalized UVs; use textureSampleLevel
+    // Offset coordinates by gradient and get delta h
+    // textureSample needs normalized UVs, use textureSampleLevel
     let dims_f = vec2f(dims);
     let downhill_px = vec2f(coords) - sobel_normalized;
     let half_texel = vec2f(0.5) / dims_f;
@@ -105,9 +105,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let sediment_here = water_sediment_here.g;
     let capacity = max(MIN_HEIGHT_DELTA, delta_h) * water_here * speed * SEDIMENT_CAPACITY;
 
-    // Write the height change: positive = deposit, negative = erode.
+    // Write the height change: positive = deposit, negative = erode
     var delta: f32 = 0.0;
-    // if its true, its a weird sink where the uphill coordinate is lower
+    // if this is true, its a weird "sink" where the uphill coordinate is lower
     // so try to fill in the sink
     if (delta_h < 0.0) {
         delta = sediment_here; // this gets clamped to delta h later anyways, so its never too large

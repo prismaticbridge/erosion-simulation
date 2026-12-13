@@ -1,6 +1,6 @@
 # pad size and chunk size are not here, the must be defined at compile time
 map_scale: 0.25
-world_height: 32.0
+world_height: 16.0
 iterations: 512
 fbm_resolution: 2
 fbm_octaves: 6
