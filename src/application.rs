@@ -4,13 +4,7 @@ use glam::{Quat, Vec3};
 use honeycomb_3d::{GpuContext, buffer::GpuBuffer};
 use winit::{event::ElementState, keyboard::KeyCode};
 
-use crate::{
-    bridge::UPDATE_HZ,
-    bridge_data::{Event, SceneState, SharedInputOutput},
-    map::Map,
-    terraingen::TerrainGenContext,
-    utils::CONFIG,
-};
+use crate::{bridge::UPDATE_HZ, map::Map, terraingen::TerrainGenContext, utils::CONFIG};
 
 //this is an upper bound
 const NUM_KEYCODES: usize = 256;
@@ -30,23 +24,17 @@ const RIGHT_LOCAL: Vec3 = Vec3::X;
 const UP_LOCAL: Vec3 = Vec3::Y;
 
 pub struct Game {
-    shared_io: Arc<SharedInputOutput>,
     keyboard_input: [bool; NUM_KEYCODES],
     camera_position: Vec3,
     camera_orientation: Quat,
     terrain_generator: TerrainGenContext,
     gpu_context: Arc<GpuContext>,
     gpu_features: wgpu::Features,
-
-    should_stop: bool,
 }
 impl Game {
-    pub fn new(shared_io: &Arc<SharedInputOutput>, renderer: &mut honeycomb_3d::Renderer) -> Self {
+    pub fn new(renderer: &mut honeycomb_3d::Renderer) -> Self {
         let main_scene = renderer.create_scene();
         // renderer.add_static_object(main_scene, &CUBE_VERTICES, &CUBE_INDICES);
-        // if let Ok(mut rs) = shared_io.render_state.lock() {
-        //     rs.scenes.push(SceneState::new());
-        // }
         let gpu_context = renderer.get_gpu_context();
         if let Err(e) = renderer.set_skybox("sky.png") {
             eprintln!("Failed to load skybox resources/sky.png: {e}");
@@ -85,12 +73,8 @@ impl Game {
         }];
 
         renderer.add_bind_group(entries, 0);
-        if let Ok(mut rs) = shared_io.render_state.lock() {
-            rs.scenes.push(SceneState::new());
-        }
         let gpu_features = renderer.enabled_features;
         Self {
-            shared_io: Arc::clone(shared_io),
             keyboard_input: [false; NUM_KEYCODES],
             camera_position: Vec3 {
                 x: 0.0,
@@ -101,7 +85,6 @@ impl Game {
             terrain_generator,
             gpu_context,
             gpu_features,
-            should_stop: false,
         }
     }
 
@@ -142,26 +125,16 @@ impl Game {
         self.camera_orientation = (local_unroll_quaternion * new_camera_orientation).normalize();
     }
 
-    fn update_events(&mut self) {
-        let events = match self.shared_io.input_events.lock() {
-            Ok(mut events) => std::mem::take(&mut *events),
-            Err(e) => {
-                eprintln!("failed to aquire lock on events: {e}");
-                return;
-            }
-        };
+    pub fn handle_mouse_motion(&mut self, delta: (f64, f64)) {
+        self.update_camera_pose(delta.0, delta.1);
+    }
 
-        for event in events {
-            match event {
-                Event::Stop => self.should_stop = true,
-                Event::MouseMotion((x, y)) => {
-                    self.update_camera_pose(x, y);
-                }
-                Event::Key((keycode, state)) => {
-                    self.keyboard_input[keycode as usize] = state == ElementState::Pressed;
-                }
-            }
-        }
+    pub fn handle_key(&mut self, keycode: KeyCode, state: ElementState) {
+        self.keyboard_input[keycode as usize] = state == ElementState::Pressed;
+    }
+
+    pub fn camera_pose(&self) -> (Vec3, Quat) {
+        (self.camera_position, self.camera_orientation)
     }
 
     fn update_input(&mut self) {
@@ -175,14 +148,7 @@ impl Game {
         }
     }
 
-    pub fn update(&mut self) -> bool {
-        self.update_events();
+    pub fn update(&mut self) {
         self.update_input();
-        if let Ok(mut rs) = self.shared_io.render_state.lock() {
-            rs.camera_state.position = self.camera_position;
-            rs.camera_state.orientation = self.camera_orientation;
-            rs.camera_state.dirty = true;
-        }
-        self.should_stop
     }
 }
