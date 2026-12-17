@@ -1,11 +1,11 @@
 pub struct Chunk {
-    pub heightmap: Vec<f32>,
+    pub heightmap: wgpu::Texture,
 
     pub is_eroded: bool,
 }
 
 impl Chunk {
-    pub fn new(heightmap: Vec<f32>) -> Self {
+    pub fn new(heightmap: wgpu::Texture) -> Self {
         Self {
             heightmap,
             is_eroded: false,

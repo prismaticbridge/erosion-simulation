@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use bytemuck::NoUninit;
 use honeycomb_3d::GpuContext;
@@ -29,7 +29,7 @@ pub struct TerrainGenContext {
     //these aren't needed, but if they get dropped wgpu frees them and then the shaders all crash
     _rain_texture: wgpu::Texture,
     _gradient_texture: wgpu::Texture,
-    heightmap_textures: [wgpu::Texture; 2], // gets read at the end
+    pub heightmap_textures: [wgpu::Texture; 2], // gets read at the end
     water_sediment_textures: [wgpu::Texture; 2],
 
     temp_buffer: Option<wgpu::Buffer>,
@@ -345,9 +345,12 @@ pub fn create_noise_map(size: wgpu::Extent3d, blur_radius: u32) -> Vec<f32> {
 /// Modifies input in-place
 pub fn generate_chunkable_fbm(
     input: &mut [f32],
+    start: (i32, i32),
+    end: (i32, i32),
+    offset: (i32, i32), // noise offset
+    stride: i32,
     config: &Config,
     seed: u32,
-    chunk_number: (i32, i32),
 ) {
     let base_res = (config.fbm_resolution, config.fbm_resolution);
     let octaves = config.fbm_octaves;
@@ -358,28 +361,18 @@ pub fn generate_chunkable_fbm(
 
     let perlin = Perlin::new(seed);
 
-    let offset = (
-        chunk_number.0 * CHUNK_SIZE as i32,
-        chunk_number.1 * CHUNK_SIZE as i32,
-    );
-
     for _ in 0..octaves {
         let res = (base_res.0 * freq_mult, base_res.1 * freq_mult);
+        for y in start.1..end.1 {
+            for x in start.0..end.0 {
+                // Map coordinates to the frequency resolution scale
+                let nx = ((x + offset.0) as f64 / CHUNK_SIZE as f64) * res.0 as f64;
+                let ny = ((y + offset.1) as f64 / CHUNK_SIZE as f64) * res.1 as f64;
+                let val = perlin.get([nx, ny]);
 
-        // check that axes are divisible by resolution
-        if CHUNK_SIZE as u32 % res.0 == 0 && CHUNK_SIZE as u32 % res.1 == 0 {
-            for y in 0..CHUNK_SIZE as i32 {
-                for x in 0..CHUNK_SIZE as i32 {
-                    // Map coordinates to the frequency resolution scale
-                    let nx = ((x + offset.0) as f64 / CHUNK_SIZE as f64) * res.0 as f64;
-                    let ny = ((y + offset.1) as f64 / CHUNK_SIZE as f64) * res.1 as f64;
-                    let val = perlin.get([nx, ny]);
-
-                    let idx = (y * CHUNK_SIZE as i32 + x) as usize;
-                    input[idx] += (val * amplitude) as f32;
-                }
+                let idx = (y * stride as i32 + x) as usize;
+                input[idx] += (val * amplitude) as f32;
             }
-            // total_amplitude += amplitude;
         }
 
         amplitude *= persistence;
@@ -388,9 +381,9 @@ pub fn generate_chunkable_fbm(
 
     // remap height values according to height offset
     // vertical scale already applied in the loop, just need to apply offset
-    for y in 0..CHUNK_SIZE as i32 {
-        for x in 0..CHUNK_SIZE as i32 {
-            let idx = (y * CHUNK_SIZE as i32 + x) as usize;
+    for y in start.1..end.1 as i32 {
+        for x in start.0..end.0 as i32 {
+            let idx = (y * stride as i32 + x) as usize;
             input[idx] += config.terrain_height_offset;
         }
     }
@@ -634,40 +627,6 @@ impl TerrainGenContext {
                     cache: Default::default(),
                 });
 
-        //         let thermal_pipeline_layout =
-        //             gpu.device
-        //                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        //                     label: Some("thermal erosion pipeline"),
-        //                     bind_group_layouts: &[None, None, Some(&heightmap_bind_group_layout)],
-        //                     immediate_size: 0,
-        //                 });
-        //
-        //         let thermal_erosion_shader_path = SHADER_DIRECTORY.join("thermal.wgsl");
-        //         let thermal_erosion_shader_source = std::fs::read_to_string(&thermal_erosion_shader_path)
-        //             .expect(&format!(
-        //                 "Failed to read {}",
-        //                 thermal_erosion_shader_path.display()
-        //             ));
-        //         let thermal_erosion_shader =
-        //             gpu.device
-        //                 .create_shader_module(wgpu::ShaderModuleDescriptor {
-        //                     label: Some("thermal erosion shader"),
-        //                     source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(
-        //                         thermal_erosion_shader_source,
-        //                     )),
-        //                 });
-        //
-        //         let thermal_pipeline =
-        //             gpu.device
-        //                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        //                     label: Some("thermal erosion pipeline"),
-        //                     layout: Some(&thermal_pipeline_layout),
-        //                     module: &thermal_erosion_shader,
-        //                     entry_point: None,
-        //                     compilation_options: Default::default(),
-        //                     cache: Default::default(),
-        //                 });
-
         let mut rain_texture = create_2d_texture(
             &gpu.device,
             "rain noise",
@@ -713,46 +672,6 @@ impl TerrainGenContext {
                     | wgpu::TextureUsages::STORAGE_BINDING,
             ),
         ];
-        // {
-        //     let mut initial_heightmap = generate_chunkable_fbm(
-        //         (config.chunk_size, config.chunk_size),
-        //         (config.fbm_resolution, config.fbm_resolution),
-        //         config.fbm_octaves,
-        //         config.fbm_persistence,
-        //     );
-        //     // erosion.py normalizes the terrain to 0..1 before simulating, and
-        //     // the erosion constants assume that range.
-        //     let min = initial_heightmap
-        //         .iter()
-        //         .copied()
-        //         .fold(f32::INFINITY, f32::min);
-        //     let max = initial_heightmap
-        //         .iter()
-        //         .copied()
-        //         .fold(f32::NEG_INFINITY, f32::max);
-        //     if max > min {
-        //         for height in &mut initial_heightmap {
-        //             *height = (*height - min) / (max - min);
-        //         }
-        //     }
-        //     let layout = get_layout_dimensions(&heightmap_textures[0]);
-        //     // The first texture is read from, so heightmap should start in that one
-        //     // Second texture starts blank but the first erosion pass will update it
-        //     upload_to_texture(&mut heightmap_textures[0], &initial_heightmap, &gpu, layout);
-        //     //save initial heightmap
-        //     let heightmap_u8: Vec<u8> = initial_heightmap
-        //         .iter()
-        //         .map(|h| (h * 255.0) as u8)
-        //         .collect();
-        //     image::save_buffer(
-        //         "initial_heightmap.png",
-        //         &heightmap_u8,
-        //         config.chunk_size,
-        //         config.chunk_size,
-        //         image::ExtendedColorType::L8,
-        //     )
-        //     .expect("Failed to save initial heightmap");
-        // }
 
         // TODO delete COPY_SRC from both of these
         let mut water_sediment_textures = [
@@ -938,32 +857,7 @@ impl TerrainGenContext {
 
     // If an encoder is not provided, this will create one
     // This consumes the command encoder for reading data back to the cpu
-    pub fn run_chunk_generation(
-        &mut self,
-        encoder: Option<wgpu::CommandEncoder>,
-        initial_heightmap: Vec<f32>,
-    ) -> Vec<f32> {
-        assert!(initial_heightmap.len() == EROSION_REGION_SIZE * EROSION_REGION_SIZE);
-        println!("Starting setup for erosion");
-        let time_start = Instant::now();
-
-        let layout_dimensions = get_layout_dimensions(&self.heightmap_textures[0]);
-        upload_to_texture(
-            &mut self.heightmap_textures[0],
-            &initial_heightmap,
-            &self.gpu,
-            layout_dimensions,
-        );
-        println!("Uploaded to GPU. elapsed: {:?}", time_start.elapsed());
-        let min = initial_heightmap
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min);
-        let max = initial_heightmap
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        println!("initial heightmap min: {min}, max: {max}");
+    pub fn run_chunk_generation(&mut self, encoder: Option<wgpu::CommandEncoder>) -> wgpu::Texture {
         let mut encoder =
             encoder.unwrap_or(self.gpu.device.create_command_encoder(&Default::default()));
         let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -981,10 +875,6 @@ impl TerrainGenContext {
             3,
             Some(&self.water_sediment_bind_groups[water_sediment_index]),
             &[],
-        );
-        println!(
-            "Setup finished, running erosion. Elapsed: {:?}",
-            time_start.elapsed()
         );
         for i in 0..CONFIG.iterations {
             //accumulate flips water/sediment textures
@@ -1028,7 +918,7 @@ impl TerrainGenContext {
             // heightmap_index = 1 - heightmap_index;
             // pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
 
-            if CONFIG.save_intermediate_images && (i % 16 == 0 || i >= 1000) {
+            if CONFIG.save_intermediate_images && (i % 16 == 0) {
                 drop(pass);
                 let filename = format!("/tmp/heightmaps/heightmap_{:04}.png", i);
                 save_heightmap(
@@ -1056,10 +946,7 @@ impl TerrainGenContext {
             }
         }
 
-        println!(
-            "Erosion finished, copying to cpu. Elapsed: {:?}",
-            time_start.elapsed()
-        );
+        drop(pass);
 
         //get last written heightmap
         //after the erosion flip, heightmap_index is the texture the last
@@ -1076,58 +963,8 @@ impl TerrainGenContext {
                 mapped_at_creation: false,
             }));
         }
-        //finish the compute pass
-        drop(pass);
-        //allocate a buffer of the correct size
-        let mut temp_buffer = self.gpu.device.create_buffer(&wgpu::wgt::BufferDescriptor {
-            label: None,
-            size: layout_dimensions.buffer_size as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        //copy the texture to a buffer so its readable to cpu
-        read_to_buffer(
-            &self.heightmap_textures[heightmap_index],
-            &mut temp_buffer,
-            &layout_dimensions,
-            &mut encoder,
-        );
-        let mut output_data = Vec::with_capacity(
-            (layout_dimensions.width * layout_dimensions.height * layout_dimensions.bytes_per_pixel)
-                as usize,
-        );
-        let submission_index = self.gpu.queue.submit(Some(encoder.finish()));
-        read_to_cpu(
-            &mut temp_buffer,
-            &mut output_data,
-            &self.gpu.device,
-            submission_index,
-            &layout_dimensions,
-        );
-
-        let output_floats: Vec<f32> = bytemuck::cast_slice(&output_data).into();
-
-        let min = output_floats.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = output_floats
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        println!("final heightmap min: {min}, max: {max}");
-        println!("Heightmap copied to cpu after {:?}", time_start.elapsed());
-
-        let mut img: ImageBuffer<image::Luma<u16>, Vec<u16>> =
-            ImageBuffer::new(layout_dimensions.width, layout_dimensions.height);
-
-        for (x, y, pixel) in img.enumerate_pixels_mut() {
-            let val_f32 = output_floats[(y * layout_dimensions.width + x) as usize];
-            let val_u16 = (val_f32.clamp(0.0, 1.0) * 65535.0) as u16;
-
-            *pixel = image::Luma([val_u16]);
-        }
-
-        img.save("final_heightmap.png")
-            .expect("Failed to save heightmap");
-
-        return output_floats;
+        self.gpu.queue.submit([encoder.finish()]);
+        //return a handle to the output texture
+        return self.heightmap_textures[heightmap_index].clone();
     }
 }

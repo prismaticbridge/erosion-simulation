@@ -4,7 +4,11 @@ use glam::{Quat, Vec3};
 use honeycomb_3d::{GpuContext, buffer::GpuBuffer};
 use winit::{event::ElementState, keyboard::KeyCode};
 
-use crate::{bridge::UPDATE_HZ, map::Map, terraingen::TerrainGenContext, utils::CONFIG};
+use crate::{
+    bridge::UPDATE_HZ,
+    map::{CHUNK_SIZE, Map},
+    utils::CONFIG,
+};
 
 //this is an upper bound
 const NUM_KEYCODES: usize = 256;
@@ -27,7 +31,7 @@ pub struct Game {
     keyboard_input: [bool; NUM_KEYCODES],
     camera_position: Vec3,
     camera_orientation: Quat,
-    terrain_generator: TerrainGenContext,
+    map: Map,
     gpu_context: Arc<GpuContext>,
     gpu_features: wgpu::Features,
 }
@@ -39,18 +43,29 @@ impl Game {
         if let Err(e) = renderer.set_skybox("sky.png") {
             eprintln!("Failed to load skybox resources/sky.png: {e}");
         }
-        let terrain_generator = TerrainGenContext::new(Arc::clone(&gpu_context));
         let mut map = Map::new(Arc::clone(&gpu_context));
         let terrain_material = renderer.add_solid_material(main_scene);
-        map.generate_chunk(0, 0);
-        let (geometry, indices) = map.create_chunk_3d_geometry(0, 0);
-        println!(
-            "geometry len: {}, indices len: {}",
-            geometry.len(),
-            indices.len()
+
+        // generate the chunk's heightmap first, then build its mesh from it
+        let heightmap_encoder = map.generate_chunk(0, 0);
+        let mut encoder = gpu_context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let vertex_buffer = map.create_chunk_3d_geometry(0, 0, &mut encoder);
+        // the heightmap must be written back before the mesh pass reads it
+        gpu_context
+            .queue
+            .submit([heightmap_encoder.finish(), encoder.finish()]);
+
+        let terrain_mesh = renderer.add_scene_object_from_buffers(
+            main_scene,
+            terrain_material,
+            vertex_buffer,
+            map.chunk_index_buffer.clone(),
+            0,
+            (CHUNK_SIZE * CHUNK_SIZE * 6) as u32,
+            0,
         );
-        let terrain_mesh =
-            renderer.add_scene_object(main_scene, terrain_material, &geometry, &indices);
         renderer.add_object_instance(
             main_scene,
             terrain_material,
@@ -77,12 +92,12 @@ impl Game {
         Self {
             keyboard_input: [false; NUM_KEYCODES],
             camera_position: Vec3 {
-                x: 0.0,
+                x: CHUNK_SIZE as f32 * CONFIG.map_scale / 2.0,
                 y: CONFIG.world_height * 2.0,
-                z: -2.0,
+                z: 100.0,
             },
             camera_orientation: Quat::IDENTITY,
-            terrain_generator,
+            map,
             gpu_context,
             gpu_features,
         }

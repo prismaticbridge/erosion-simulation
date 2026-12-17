@@ -149,7 +149,7 @@ impl ApplicationHandler for App {
                 self.last_frame_time = now;
                 self.update_accumulator += frame_delta;
 
-                // Run simulation at a fixed rate, independent of the display refresh rate
+                // if render takes too long to run, we can run multiple update steps to compensate
                 let mut steps = 0;
                 while self.update_accumulator >= UPDATE_LOOP_DELAY && steps < MAX_CATCHUP_STEPS {
                     state.game.update();
