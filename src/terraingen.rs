@@ -7,8 +7,8 @@ use noise::{NoiseFn, Perlin};
 use wgpu::{ShaderModuleDescriptor, SubmissionIndex};
 
 use crate::{
+    configs::{CONFIG, Config, SHADER_DIRECTORY},
     map::{CHUNK_SIZE, PAD_SIZE},
-    utils::{CONFIG, Config, SHADER_DIRECTORY},
 };
 
 const WORKGROUP_SIZE: u32 = 16;

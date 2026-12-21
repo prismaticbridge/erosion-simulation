@@ -1,11 +1,9 @@
 use std::{
-    path::PathBuf,
-    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use honeycomb_3d::{Renderer, ShaderConfig};
+use honeycomb_3d::Renderer;
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, KeyEvent, WindowEvent},
@@ -48,48 +46,18 @@ impl App {
     }
 }
 
-pub fn get_additional_bind_groups() -> ShaderConfig<'static> {
-    static LIGHT_DIRECTION_BIND_GROUP_LAYOUTS: &[wgpu::BindGroupLayoutDescriptor] =
-        &[wgpu::BindGroupLayoutDescriptor {
-            label: Some("light direction"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        }];
-
-    return ShaderConfig {
-        shader_path: PathBuf::from_str("shaders/render_terrain.wgsl").unwrap(),
-        additional_bind_group_layouts: LIGHT_DIRECTION_BIND_GROUP_LAYOUTS,
-    };
-}
-
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
             return;
         }
 
-        let additional_bind_groups = get_additional_bind_groups();
-        let result = pollster::block_on(Renderer::new(
-            event_loop,
-            &REQUESTED_FEATURES,
-            Some(&additional_bind_groups),
-        ));
+        let result = pollster::block_on(Renderer::new(event_loop, &REQUESTED_FEATURES));
         let mut renderer = match result {
             Ok(renderer) => renderer,
-            Err(features) => pollster::block_on(Renderer::new(
-                event_loop,
-                &features,
-                Some(&additional_bind_groups),
-            ))
-            .expect("Failed to create renderer with features that are supposed to be supported"),
+            Err(features) => pollster::block_on(Renderer::new(event_loop, &features)).expect(
+                "Failed to create renderer with features that are supposed to be supported",
+            ),
         };
 
         let window = Arc::clone(&renderer.window);

@@ -5,8 +5,8 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     chunk::Chunk,
+    configs::{CONFIG, SHADER_DIRECTORY},
     terraingen::{TerrainGenContext, generate_chunkable_fbm},
-    utils::{CONFIG, SHADER_DIRECTORY},
 };
 
 // const ALPHA_SCALE_FACTOR: f32 = 4.0;

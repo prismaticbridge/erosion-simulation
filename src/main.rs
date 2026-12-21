@@ -1,10 +1,10 @@
 mod application;
-mod bridge;
 mod chunk;
+mod configs;
 mod map;
 mod terraingen;
-mod utils;
-use crate::bridge::App;
+mod window;
+use crate::window::App;
 use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
 

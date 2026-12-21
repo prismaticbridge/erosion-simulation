@@ -1,13 +1,13 @@
 use std::{num::NonZero, sync::Arc};
 
 use glam::{Quat, Vec3};
-use honeycomb_3d::{GpuContext, buffer::GpuBuffer};
+use honeycomb_3d::{GpuContext, buffer::GpuBuffer, vertex::Vertex};
 use winit::{event::ElementState, keyboard::KeyCode};
 
 use crate::{
-    bridge::UPDATE_HZ,
+    configs::{CONFIG, skybox_pipeline_config, terrain_pipeline_config},
     map::{CHUNK_SIZE, Map},
-    utils::CONFIG,
+    window::UPDATE_HZ,
 };
 
 //this is an upper bound
@@ -20,6 +20,29 @@ const MOVEMENT_PER_TICK: f32 = MOVEMENT_SPEED / UPDATE_HZ as f32;
 const LIGHT_DIRECTION: Vec3 = Vec3::new(-0.57735027, -0.57735027, -0.57735027);
 const FIX_CAMERA_ROLL_RATE: f32 = -1.0;
 // const LIGHT_DIRECTION: Vec3 = Vec3::new(1000.0, 0.0, 0.0);
+
+// Fullscreen triangle in NDC. The skybox shader only reads `position`.
+const SKYBOX_VERTICES: [Vertex; 3] = [
+    Vertex {
+        position: [-1.0, -1.0, 0.0],
+        normal: [0.0; 3],
+        uv: [0.0; 2],
+        color: [1.0; 4],
+    },
+    Vertex {
+        position: [3.0, -1.0, 0.0],
+        normal: [0.0; 3],
+        uv: [0.0; 2],
+        color: [1.0; 4],
+    },
+    Vertex {
+        position: [-1.0, 3.0, 0.0],
+        normal: [0.0; 3],
+        uv: [0.0; 2],
+        color: [1.0; 4],
+    },
+];
+const SKYBOX_INDICES: [u32; 3] = [0, 1, 2];
 
 //local forward vector used in quaternion calculations
 //not needed but makes it less confusing imo
@@ -38,14 +61,11 @@ pub struct Game {
 impl Game {
     pub fn new(renderer: &mut honeycomb_3d::Renderer) -> Self {
         let main_scene = renderer.create_scene();
-        // renderer.add_static_object(main_scene, &CUBE_VERTICES, &CUBE_INDICES);
         let gpu_context = renderer.get_gpu_context();
-        if let Err(e) = renderer.set_skybox("sky.png") {
-            eprintln!("Failed to load skybox resources/sky.png: {e}");
-        }
         let mut map = Map::new(Arc::clone(&gpu_context));
-        let terrain_material = renderer.add_solid_material(main_scene);
-
+        let terrain_pipeline = renderer.create_pipeline(&terrain_pipeline_config());
+        let terrain_material =
+            renderer.add_solid_material_with_pipeline(main_scene, terrain_pipeline);
         // generate the chunk's heightmap first, then build its mesh from it
         let heightmap_encoder = map.generate_chunk(0, 0);
         let mut encoder = gpu_context
@@ -87,7 +107,25 @@ impl Game {
             }),
         }];
 
-        renderer.add_bind_group(entries, 0);
+        renderer.set_material_bind_group(main_scene, terrain_material, 0, entries);
+
+        //add the skybox
+        let skybox_pipeline = renderer.create_pipeline(&skybox_pipeline_config());
+        let skybox_material =
+            renderer.add_scene_material_with_pipeline(main_scene, "sky.png", skybox_pipeline);
+        let skybox_mesh = renderer.add_scene_object(
+            main_scene,
+            skybox_material,
+            &SKYBOX_VERTICES,
+            &SKYBOX_INDICES,
+        );
+        renderer.add_object_instance(
+            main_scene,
+            skybox_material,
+            skybox_mesh,
+            glam::Mat4::IDENTITY,
+        );
+
         let gpu_features = renderer.enabled_features;
         Self {
             keyboard_input: [false; NUM_KEYCODES],
