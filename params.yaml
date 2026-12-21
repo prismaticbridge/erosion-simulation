@@ -2,6 +2,7 @@
 map_scale: 0.25
 world_height: 16.0
 iterations: 512
+erosion_iterations_per_frame: 64
 fbm_resolution: 2
 fbm_octaves: 6
 fbm_persistence: 0.45

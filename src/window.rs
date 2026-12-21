@@ -120,7 +120,7 @@ impl ApplicationHandler for App {
                 // if render takes too long to run, we can run multiple update steps to compensate
                 let mut steps = 0;
                 while self.update_accumulator >= UPDATE_LOOP_DELAY && steps < MAX_CATCHUP_STEPS {
-                    state.game.update();
+                    state.game.update(&mut state.renderer);
                     self.update_accumulator -= UPDATE_LOOP_DELAY;
                     steps += 1;
                 }

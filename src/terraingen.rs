@@ -1,18 +1,146 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use bytemuck::NoUninit;
-use honeycomb_3d::GpuContext;
+use honeycomb_3d::{GpuContext, vertex::Vertex};
 use image::ImageBuffer;
 use noise::{NoiseFn, Perlin};
-use wgpu::{ShaderModuleDescriptor, SubmissionIndex};
+use wgpu::{ShaderModuleDescriptor, SubmissionIndex, util::DeviceExt};
 
 use crate::{
+    chunk::Chunk,
     configs::{CONFIG, Config, SHADER_DIRECTORY},
-    map::{CHUNK_SIZE, PAD_SIZE},
+    map::{CHUNK_HEIGHTMAP_SIZE, CHUNK_SIZE, PAD_SIZE},
 };
 
 const WORKGROUP_SIZE: u32 = 16;
 pub const EROSION_REGION_SIZE: usize = CHUNK_SIZE + PAD_SIZE * 2;
+
+struct RegionDesc {
+    chunk_offset: (i32, i32),
+    src_origin: (usize, usize),
+    dst_origin: (usize, usize),
+    size: (usize, usize),
+}
+
+const REGIONS: [RegionDesc; 9] = [
+    RegionDesc {
+        chunk_offset: (-1, -1),
+        src_origin: (CHUNK_SIZE - PAD_SIZE, CHUNK_SIZE - PAD_SIZE),
+        dst_origin: (0, 0),
+        size: (PAD_SIZE, PAD_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (0, -1),
+        src_origin: (0, CHUNK_SIZE - PAD_SIZE),
+        dst_origin: (PAD_SIZE, 0),
+        size: (CHUNK_SIZE, PAD_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (1, -1),
+        src_origin: (0, CHUNK_SIZE - PAD_SIZE),
+        dst_origin: (PAD_SIZE + CHUNK_SIZE, 0),
+        size: (PAD_SIZE, PAD_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (-1, 0),
+        src_origin: (CHUNK_SIZE - PAD_SIZE, 0),
+        dst_origin: (0, PAD_SIZE),
+        size: (PAD_SIZE, CHUNK_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (0, 0),
+        src_origin: (0, 0),
+        dst_origin: (PAD_SIZE, PAD_SIZE),
+        size: (CHUNK_SIZE, CHUNK_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (1, 0),
+        src_origin: (0, 0),
+        dst_origin: (CHUNK_SIZE + PAD_SIZE, PAD_SIZE),
+        size: (PAD_SIZE, CHUNK_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (-1, 1),
+        src_origin: (CHUNK_SIZE - PAD_SIZE, 0),
+        dst_origin: (0, CHUNK_SIZE + PAD_SIZE),
+        size: (PAD_SIZE, PAD_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (0, 1),
+        src_origin: (0, 0),
+        dst_origin: (PAD_SIZE, CHUNK_SIZE + PAD_SIZE),
+        size: (CHUNK_SIZE, PAD_SIZE),
+    },
+    RegionDesc {
+        chunk_offset: (1, 1),
+        src_origin: (0, 0),
+        dst_origin: (CHUNK_SIZE + PAD_SIZE, CHUNK_SIZE + PAD_SIZE),
+        size: (PAD_SIZE, PAD_SIZE),
+    },
+];
+
+fn copy_region(
+    encoder: &mut wgpu::CommandEncoder,
+    src_texture: &wgpu::Texture,
+    dst_texture: &wgpu::Texture,
+    src_pt: (usize, usize),
+    dst_pt: (usize, usize),
+    size: (usize, usize),
+) {
+    let origin = wgpu::Origin3d {
+        x: src_pt.0 as u32,
+        y: src_pt.1 as u32,
+        z: 0,
+    };
+    let dst = wgpu::Origin3d {
+        x: dst_pt.0 as u32,
+        y: dst_pt.1 as u32,
+        z: 0,
+    };
+    let copy_size = wgpu::Extent3d {
+        width: size.0 as u32,
+        height: size.1 as u32,
+        depth_or_array_layers: 1,
+    };
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfoBase {
+            texture: src_texture,
+            mip_level: 0,
+            origin,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfoBase {
+            texture: dst_texture,
+            mip_level: 0,
+            origin: dst,
+            aspect: wgpu::TextureAspect::All,
+        },
+        copy_size,
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ChunkGenerationState {
+    Idle,
+    ErosionSetup {
+        x: i32,
+        y: i32,
+    },
+    Eroding {
+        x: i32,
+        y: i32,
+        iteration: u32,
+        heightmap_index: usize,
+        water_sediment_index: usize,
+    },
+    Mesh {
+        x: i32,
+        y: i32,
+    },
+}
 
 pub struct TerrainGenContext {
     // These are GPU objects required for chunk generation
@@ -32,8 +160,15 @@ pub struct TerrainGenContext {
     pub heightmap_textures: [wgpu::Texture; 2], // gets read at the end
     water_sediment_textures: [wgpu::Texture; 2],
 
-    temp_buffer: Option<wgpu::Buffer>,
     gpu: Arc<GpuContext>,
+
+    // chunk mesh generation (compute, see shaders/build_mesh.wgsl)
+    mesh_pipeline: wgpu::ComputePipeline,
+    mesh_bind_group_layout: wgpu::BindGroupLayout,
+    mesh_params_buffer: wgpu::Buffer,
+
+    state: ChunkGenerationState,
+    chunk_generations_queue: VecDeque<(i32, i32)>,
 
     // water_sediment_index: u8,
     texture_size: wgpu::Extent3d,
@@ -826,6 +961,90 @@ impl TerrainGenContext {
             }),
         ];
 
+        // chunk mesh generation pipeline
+        let mesh_shader_path = SHADER_DIRECTORY.join("build_mesh.wgsl");
+        let mesh_shader_source = std::fs::read_to_string(&mesh_shader_path)
+            .expect(&format!("Failed to read {}", mesh_shader_path.display()));
+        let mesh_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("build mesh shader"),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(mesh_shader_source)),
+            });
+
+        let mesh_bind_group_layout =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("build mesh bind group layout"),
+                    entries: &[
+                        // 0: chunk heightmap, read with textureLoad
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        // 1: generation parameters (map_scale, world_height)
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        // 2: vertex buffer, written as a storage buffer
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+        let mesh_pipeline_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("build mesh pipeline layout"),
+                    bind_group_layouts: &[Some(&mesh_bind_group_layout)],
+                    immediate_size: 0,
+                });
+
+        let mesh_pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("build mesh pipeline"),
+                layout: Some(&mesh_pipeline_layout),
+                module: &mesh_shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: Default::default(),
+            });
+
+        let mesh_params_buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("build mesh params"),
+                contents: bytemuck::cast_slice(&[
+                    CONFIG.map_scale,
+                    CONFIG.world_height,
+                    0.0f32,
+                    0.0f32,
+                ]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
         Self {
             accumulate_pipeline,
             erosion_pipeline,
@@ -842,8 +1061,12 @@ impl TerrainGenContext {
             _gradient_texture: gradient_texture,
             heightmap_textures,
             water_sediment_textures,
-            temp_buffer: None,
             gpu,
+            mesh_pipeline,
+            mesh_bind_group_layout,
+            mesh_params_buffer,
+            state: ChunkGenerationState::Idle,
+            chunk_generations_queue: VecDeque::new(),
             texture_size,
         }
     }
@@ -855,35 +1078,37 @@ impl TerrainGenContext {
         )
     }
 
-    // If an encoder is not provided, this will create one
-    // This consumes the command encoder for reading data back to the cpu
-    pub fn run_chunk_generation(&mut self, encoder: Option<wgpu::CommandEncoder>) -> wgpu::Texture {
-        let mut encoder =
-            encoder.unwrap_or(self.gpu.device.create_command_encoder(&Default::default()));
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+    fn record_erosion_steps(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        iteration: &mut u32,
+        heightmap_index: &mut usize,
+        water_sediment_index: &mut usize,
+        max_steps: u32,
+    ) -> wgpu::CommandEncoder {
+        let steps = max_steps.min(CONFIG.iterations.saturating_sub(*iteration));
+        if steps == 0 {
+            return encoder;
+        }
+
         let workgroup_dispatch_counts = self.dispatch_workgroups();
-        //bind group 0 rain never changes
+        let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_bind_group(0, Some(&self.rain_bind_group), &[]);
-        //bind group 1 sobel gradients is split between read/write but not ping pong
-        //So bind it right before the shader runs
-        //bind group 2 changes on erosion shader, 3 on advection shader
-        //So rebind them when needed
-        let mut heightmap_index = 0;
-        pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
-        let mut water_sediment_index = 0;
+        pass.set_bind_group(2, Some(&self.heightmap_bind_groups[*heightmap_index]), &[]);
         pass.set_bind_group(
             3,
-            Some(&self.water_sediment_bind_groups[water_sediment_index]),
+            Some(&self.water_sediment_bind_groups[*water_sediment_index]),
             &[],
         );
-        for i in 0..CONFIG.iterations {
+
+        for _ in 0..steps {
             //accumulate flips water/sediment textures
             pass.set_pipeline(&self.accumulate_pipeline);
             pass.dispatch_workgroups(workgroup_dispatch_counts.0, workgroup_dispatch_counts.1, 1);
-            water_sediment_index = 1 - water_sediment_index;
+            *water_sediment_index = 1 - *water_sediment_index;
             pass.set_bind_group(
                 3,
-                Some(&self.water_sediment_bind_groups[water_sediment_index]),
+                Some(&self.water_sediment_bind_groups[*water_sediment_index]),
                 &[],
             );
 
@@ -892,12 +1117,12 @@ impl TerrainGenContext {
             pass.set_pipeline(&self.erosion_pipeline);
             pass.set_bind_group(1, Some(&self.sobel_write_bind_group), &[]);
             pass.dispatch_workgroups(workgroup_dispatch_counts.0, workgroup_dispatch_counts.1, 1);
-            heightmap_index = 1 - heightmap_index;
-            pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
-            water_sediment_index = 1 - water_sediment_index;
+            *heightmap_index = 1 - *heightmap_index;
+            pass.set_bind_group(2, Some(&self.heightmap_bind_groups[*heightmap_index]), &[]);
+            *water_sediment_index = 1 - *water_sediment_index;
             pass.set_bind_group(
                 3,
-                Some(&self.water_sediment_bind_groups[water_sediment_index]),
+                Some(&self.water_sediment_bind_groups[*water_sediment_index]),
                 &[],
             );
 
@@ -905,31 +1130,28 @@ impl TerrainGenContext {
             pass.set_pipeline(&self.advect_pipeline);
             pass.set_bind_group(1, Some(&self.sobel_read_bind_group), &[]);
             pass.dispatch_workgroups(workgroup_dispatch_counts.0, workgroup_dispatch_counts.1, 1);
-            water_sediment_index = 1 - water_sediment_index;
+            *water_sediment_index = 1 - *water_sediment_index;
             pass.set_bind_group(
                 3,
-                Some(&self.water_sediment_bind_groups[water_sediment_index]),
+                Some(&self.water_sediment_bind_groups[*water_sediment_index]),
                 &[],
             );
 
-            //thermal erosion
-            // pass.set_pipeline(&self.thermal_pipeline);
-            // pass.dispatch_workgroups(workgroup_dispatch_counts.0, workgroup_dispatch_counts.1, 1);
-            // heightmap_index = 1 - heightmap_index;
-            // pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
+            let completed_iteration = *iteration;
+            *iteration += 1;
 
-            if CONFIG.save_intermediate_images && (i % 16 == 0) {
+            if CONFIG.save_intermediate_images && completed_iteration % 16 == 0 {
                 drop(pass);
-                let filename = format!("/tmp/heightmaps/heightmap_{:04}.png", i);
+                let filename = format!("/tmp/heightmaps/heightmap_{:04}.png", completed_iteration);
                 save_heightmap(
-                    &self.heightmap_textures[heightmap_index],
+                    &self.heightmap_textures[*heightmap_index],
                     &filename,
                     encoder,
                     &self.gpu,
                 );
-                let filename = format!("/tmp/heightmaps/water_{:04}.png", i);
+                let filename = format!("/tmp/heightmaps/water_{:04}.png", completed_iteration);
                 save_heightmap(
-                    &self.water_sediment_textures[water_sediment_index],
+                    &self.water_sediment_textures[*water_sediment_index],
                     &filename,
                     self.gpu.device.create_command_encoder(&Default::default()),
                     &self.gpu,
@@ -937,34 +1159,327 @@ impl TerrainGenContext {
                 encoder = self.gpu.device.create_command_encoder(&Default::default());
                 pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_bind_group(0, Some(&self.rain_bind_group), &[]);
-                pass.set_bind_group(2, Some(&self.heightmap_bind_groups[heightmap_index]), &[]);
+                pass.set_bind_group(2, Some(&self.heightmap_bind_groups[*heightmap_index]), &[]);
                 pass.set_bind_group(
                     3,
-                    Some(&self.water_sediment_bind_groups[water_sediment_index]),
+                    Some(&self.water_sediment_bind_groups[*water_sediment_index]),
                     &[],
                 );
             }
         }
 
         drop(pass);
+        encoder
+    }
 
-        //get last written heightmap
-        //after the erosion flip, heightmap_index is the texture the last
-        //erosion pass wrote to; do not flip again or we read the previous frame
-        let layout_dimensions = get_layout_dimensions(&self.heightmap_textures[heightmap_index]);
-        //allocate a buffer of the correct size
-        if self.temp_buffer.is_none()
-            || self.temp_buffer.as_ref().unwrap().size() < layout_dimensions.buffer_size as u64
-        {
-            self.temp_buffer = Some(self.gpu.device.create_buffer(&wgpu::wgt::BufferDescriptor {
-                label: None,
-                size: layout_dimensions.buffer_size as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+    fn record_erosion_setup(
+        &self,
+        x: i32,
+        y: i32,
+        chunks: &mut HashMap<(i32, i32), Chunk>,
+        seed: u32,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if let Some(chunk) = chunks.get(&(x, y)) {
+            // will be removed eventually, but this means generate_chunk was called on a chunk it shouldn't've been called on
+            if chunk.is_eroded {
+                panic!("Chunk already eroded!!! Error!!")
+            }
         }
-        self.gpu.queue.submit([encoder.finish()]);
-        //return a handle to the output texture
-        return self.heightmap_textures[heightmap_index].clone();
+
+        let gen_heightmap = self.heightmap_textures[0].clone();
+
+        // copy borders from surrounding chunks
+        for region in REGIONS {
+            let (reg_x, reg_y) = region.chunk_offset;
+            let chunk = match chunks.get(&(x + reg_x, y + reg_y)) {
+                Some(c) => c,
+                None => {
+                    // if the chunk doesn't exist, generate its base heightmap, since
+                    // the partially eroded geometry needs to be written back later
+                    let mut new_heightmap = vec![0.0; CHUNK_HEIGHTMAP_SIZE * CHUNK_HEIGHTMAP_SIZE];
+                    generate_chunkable_fbm(
+                        &mut new_heightmap,
+                        (1, 1),
+                        ((1 + CHUNK_SIZE) as i32, (1 + CHUNK_SIZE) as i32),
+                        (
+                            (x + reg_x) * CHUNK_SIZE as i32 - 1,
+                            (y + reg_y) * CHUNK_SIZE as i32 - 1,
+                        ),
+                        CHUNK_HEIGHTMAP_SIZE as i32,
+                        &CONFIG,
+                        seed,
+                    );
+
+                    let heightmap = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("chunk heightmap texture"),
+                        size: wgpu::Extent3d {
+                            width: CHUNK_HEIGHTMAP_SIZE as u32,
+                            height: CHUNK_HEIGHTMAP_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::R32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+
+                    self.gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &heightmap,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(&new_heightmap),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some((CHUNK_HEIGHTMAP_SIZE * size_of::<f32>()) as u32),
+                            rows_per_image: None,
+                        },
+                        wgpu::Extent3d {
+                            width: CHUNK_HEIGHTMAP_SIZE as u32,
+                            height: CHUNK_HEIGHTMAP_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+
+                    chunks.insert((x + reg_x, y + reg_y), Chunk::new(heightmap, 0));
+                    chunks.get(&(x + reg_x, y + reg_y)).unwrap()
+                }
+            };
+
+            copy_region(
+                encoder,
+                &chunk.heightmap,
+                &gen_heightmap,
+                region.src_origin,
+                region.dst_origin,
+                region.size,
+            );
+        }
+    }
+
+    fn record_writeback(
+        &self,
+        x: i32,
+        y: i32,
+        chunks: &mut HashMap<(i32, i32), Chunk>,
+        heightmap_index: usize,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let final_heightmap = &self.heightmap_textures[heightmap_index];
+        // since some data is from adjacent chunks, need to writeback modified data to those chunks
+        for region in REGIONS {
+            let (reg_x, reg_y) = region.chunk_offset;
+            let chunk = chunks
+                .get_mut(&(x + reg_x, y + reg_y))
+                .expect("neighbor chunk missing during writeback");
+            copy_region(
+                encoder,
+                final_heightmap,
+                &chunk.heightmap,
+                region.dst_origin,
+                region.src_origin,
+                region.size,
+            );
+        }
+    }
+
+    fn record_mesh_generation(
+        &self,
+        chunk: &Chunk,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu::Buffer {
+        let heightmap_view = chunk
+            .heightmap
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // one vertex per grid point: (CHUNK_SIZE + 1)^2
+        let vertex_count = (CHUNK_SIZE + 1) * (CHUNK_SIZE + 1);
+        let vertex_buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk vertex buffer"),
+            size: (vertex_count * size_of::<Vertex>()) as u64,
+            // STORAGE so the compute shader can write it, VERTEX so the render pass can draw it
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("build mesh bind group"),
+                layout: &self.mesh_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&heightmap_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.mesh_params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: vertex_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+
+        let workgroups = (CHUNK_SIZE as u32 + 1).div_ceil(WORKGROUP_SIZE);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("build chunk mesh"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, workgroups, 1);
+        }
+
+        vertex_buffer
+    }
+
+    /// Generates a full chunk, including erosion and its mesh.
+    /// Returns an encoder that must be submitted, and the vertex buffer for the chunk mesh.
+    pub fn generate_chunk(
+        &mut self,
+        x: i32,
+        y: i32,
+        chunks: &mut HashMap<(i32, i32), Chunk>,
+        seed: u32,
+    ) -> (wgpu::CommandEncoder, wgpu::Buffer) {
+        assert!(
+            matches!(self.state, ChunkGenerationState::Idle),
+            "cannot generate a full chunk while another chunk is in progress"
+        );
+        self.state = ChunkGenerationState::ErosionSetup { x, y };
+
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.record_erosion_setup(x, y, chunks, seed, &mut encoder);
+
+        let mut iteration = 0;
+        let mut heightmap_index = 0;
+        let mut water_sediment_index = 0;
+        encoder = self.record_erosion_steps(
+            encoder,
+            &mut iteration,
+            &mut heightmap_index,
+            &mut water_sediment_index,
+            CONFIG.iterations,
+        );
+        self.record_writeback(x, y, chunks, heightmap_index, &mut encoder);
+
+        let vertex_buffer = {
+            let chunk = chunks
+                .get(&(x, y))
+                .expect("target chunk missing after generation");
+            self.record_mesh_generation(chunk, &mut encoder)
+        };
+        self.state = ChunkGenerationState::Idle;
+        (encoder, vertex_buffer)
+    }
+
+    pub fn enqueue_chunk_generation(&mut self, x: i32, y: i32) {
+        self.chunk_generations_queue.push_back((x, y));
+    }
+
+    /// Advances chunk generation by one phase: erosion setup, one batch of
+    /// `erosion_iterations_per_frame` erosion iterations, or mesh generation.
+    /// Call with the same `(x, y)` until the returned vertex buffer is `Some`.
+    /// Returns an encoder that must be submitted in order. The vertex buffer is
+    /// returned when the mesh phase completes.
+    pub fn advance_chunk_generation(
+        &mut self,
+        chunks: &mut HashMap<(i32, i32), Chunk>,
+        seed: u32,
+    ) -> (wgpu::CommandEncoder, Option<(wgpu::Buffer, i32, i32)>) {
+        if matches!(self.state, ChunkGenerationState::Idle) {
+            if let Some(new_chunk) = self.chunk_generations_queue.pop_front() {
+                self.state = ChunkGenerationState::ErosionSetup {
+                    x: new_chunk.0,
+                    y: new_chunk.1,
+                };
+            }
+        }
+
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        match self.state {
+            ChunkGenerationState::Idle => return (encoder, None),
+            ChunkGenerationState::ErosionSetup {
+                x: active_x,
+                y: active_y,
+            } => {
+                self.record_erosion_setup(active_x, active_y, chunks, seed, &mut encoder);
+                self.state = ChunkGenerationState::Eroding {
+                    x: active_x,
+                    y: active_y,
+                    iteration: 0,
+                    heightmap_index: 0,
+                    water_sediment_index: 0,
+                };
+                (encoder, None)
+            }
+            ChunkGenerationState::Eroding {
+                x: active_x,
+                y: active_y,
+                iteration,
+                heightmap_index,
+                water_sediment_index,
+            } => {
+                let mut iteration = iteration;
+                let mut heightmap_index = heightmap_index;
+                let mut water_sediment_index = water_sediment_index;
+                let mut encoder = self.record_erosion_steps(
+                    encoder,
+                    &mut iteration,
+                    &mut heightmap_index,
+                    &mut water_sediment_index,
+                    CONFIG.erosion_iterations_per_frame,
+                );
+                if iteration >= CONFIG.iterations {
+                    self.record_writeback(
+                        active_x,
+                        active_y,
+                        chunks,
+                        heightmap_index,
+                        &mut encoder,
+                    );
+                    self.state = ChunkGenerationState::Mesh {
+                        x: active_x,
+                        y: active_y,
+                    };
+                } else {
+                    self.state = ChunkGenerationState::Eroding {
+                        x: active_x,
+                        y: active_y,
+                        iteration,
+                        heightmap_index,
+                        water_sediment_index,
+                    };
+                }
+                (encoder, None)
+            }
+            ChunkGenerationState::Mesh {
+                x: active_x,
+                y: active_y,
+            } => {
+                let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+                let vertex_buffer = {
+                    let chunk = chunks
+                        .get(&(active_x, active_y))
+                        .expect("target chunk missing during mesh generation");
+                    self.record_mesh_generation(chunk, &mut encoder)
+                };
+                self.state = ChunkGenerationState::Idle;
+                (encoder, Some((vertex_buffer, active_x, active_y)))
+            }
+        }
     }
 }

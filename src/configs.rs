@@ -8,6 +8,7 @@ pub struct Config {
     pub map_scale: f32,
     pub world_height: f32,
     pub iterations: u32,
+    pub erosion_iterations_per_frame: u32,
     pub fbm_resolution: u32,
     pub fbm_octaves: u32,
     pub fbm_persistence: f64,

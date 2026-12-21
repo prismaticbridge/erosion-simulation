@@ -26,7 +26,14 @@ const DIFFUSE: f32 = 0.2;
 @vertex
 fn vs_main(vertex: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    out.clip_position = camera * vec4<f32>(vertex.position, 1.0);
+    let model_matrix = mat4x4<f32>(
+            vertex.model_col0,
+            vertex.model_col1,
+            vertex.model_col2,
+            vertex.model_col3,
+        );
+    let world_position = model_matrix * vec4<f32>(vertex.position, 1.0);
+    out.clip_position = camera * world_position;
     let ndotl = max(0.0, dot(vertex.normal, -light_direction));
     let lighting = min(1.0, ndotl + DIFFUSE);
     // let lighting = ndotl + DIFFUSE;

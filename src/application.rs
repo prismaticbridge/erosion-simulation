@@ -1,7 +1,7 @@
 use std::{num::NonZero, sync::Arc};
 
-use glam::{Quat, Vec3};
-use honeycomb_3d::{GpuContext, buffer::GpuBuffer, vertex::Vertex};
+use glam::{Mat4, Quat, Vec3};
+use honeycomb_3d::{GpuContext, Renderer, buffer::GpuBuffer, vertex::Vertex};
 use winit::{event::ElementState, keyboard::KeyCode};
 
 use crate::{
@@ -55,6 +55,8 @@ pub struct Game {
     camera_position: Vec3,
     camera_orientation: Quat,
     map: Map,
+    main_scene: usize,
+    terrain_material: usize,
     gpu_context: Arc<GpuContext>,
     gpu_features: wgpu::Features,
 }
@@ -66,16 +68,13 @@ impl Game {
         let terrain_pipeline = renderer.create_pipeline(&terrain_pipeline_config());
         let terrain_material =
             renderer.add_solid_material_with_pipeline(main_scene, terrain_pipeline);
-        // generate the chunk's heightmap first, then build its mesh from it
-        let heightmap_encoder = map.generate_chunk(0, 0);
-        let mut encoder = gpu_context
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        let vertex_buffer = map.create_chunk_3d_geometry(0, 0, &mut encoder);
-        // the heightmap must be written back before the mesh pass reads it
-        gpu_context
-            .queue
-            .submit([heightmap_encoder.finish(), encoder.finish()]);
+        // generate the chunk's heightmap and mesh, then submit both before drawing
+        let (encoder, vertex_buffer) = map.generate_chunk(0, 0);
+        gpu_context.queue.submit([encoder.finish()]);
+        map.enqueue_chunk_generation(-1, 0);
+        map.enqueue_chunk_generation(0, -1);
+        map.enqueue_chunk_generation(1, 0);
+        map.enqueue_chunk_generation(0, 1);
 
         let terrain_mesh = renderer.add_scene_object_from_buffers(
             main_scene,
@@ -132,10 +131,12 @@ impl Game {
             camera_position: Vec3 {
                 x: CHUNK_SIZE as f32 * CONFIG.map_scale / 2.0,
                 y: CONFIG.world_height * 2.0,
-                z: 100.0,
+                z: 200.0,
             },
             camera_orientation: Quat::IDENTITY,
             map,
+            main_scene,
+            terrain_material,
             gpu_context,
             gpu_features,
         }
@@ -201,7 +202,38 @@ impl Game {
         }
     }
 
-    pub fn update(&mut self) {
+    fn update_chunk_generation(&mut self, renderer: &mut Renderer) {
+        let (encoder, result) = self.map.advance_chunk_generation();
+        self.gpu_context.queue.submit([encoder.finish()]);
+        if let Some((buffer, x, y)) = result {
+            let chunk_obj = renderer.add_scene_object_from_buffers(
+                self.main_scene,
+                self.terrain_material,
+                buffer,
+                self.map.chunk_index_buffer.clone(),
+                0,
+                (CHUNK_SIZE * CHUNK_SIZE * 6) as u32,
+                0,
+            );
+
+            let transform = Mat4::from_translation(Vec3 {
+                x: (x * CHUNK_SIZE as i32) as f32 * CONFIG.map_scale,
+                y: 0.0,
+                z: (y * CHUNK_SIZE as i32) as f32 * CONFIG.map_scale,
+            });
+            println!("generated chunk {}, {}", x, y);
+            renderer.add_object_instance(
+                self.main_scene,
+                self.terrain_material,
+                chunk_obj,
+                transform,
+            );
+            self.map.set_chunk_object_idx(x, y, chunk_obj);
+        }
+    }
+
+    pub fn update(&mut self, renderer: &mut Renderer) {
         self.update_input();
+        self.update_chunk_generation(renderer);
     }
 }
