@@ -30,6 +30,7 @@ struct ChunkParams {
 @group(0) @binding(0) var heightmap: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> params: ChunkParams;
 @group(0) @binding(2) var<storage, read_write> vertices: array<f32>;
+@group(0) @binding(3) var<uniform> offset: vec2<i32>;
 
 fn height_to_color(height: f32) -> vec4<f32> {
     if (height <= HILLSHADING_THRESHOLDS[0]) {
@@ -77,14 +78,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // can be computed without special-casing the edges, so the vertex grid is
     // two texels smaller than the texture
     let tex_dims = textureDimensions(heightmap);
-    let grid = vec2<u32>(tex_dims.x - 2u, tex_dims.y - 2u);
+    let grid = vec2<i32>(i32(tex_dims.x) - 2, i32(tex_dims.y) - 2);
 
     // last workgroup is partial: (CHUNK_SIZE + 1) is not a multiple of 16
-    if (id.x >= grid.x || id.y >= grid.y) {
+    let vertex = vec2<i32>(id.xy) + offset;
+    if (vertex.x < 0 || vertex.y < 0 || vertex.x >= grid.x || vertex.y >= grid.y) {
         return;
     }
+    let center = vertex + vec2<i32>(1, 1); //coordinate to load texture from
 
-    let center = vec2<i32>(id.xy) + vec2<i32>(1, 1);
     let h = textureLoad(heightmap, center, 0).x;
     let left = textureLoad(heightmap, center + vec2<i32>(-1, 0), 0).x;
     let right = textureLoad(heightmap, center + vec2<i32>(1, 0), 0).x;
@@ -96,13 +98,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let dz = (down - up) * params.world_height * 0.5;
     let normal = normalize(vec3<f32>(-dx, params.map_scale, -dz));
 
-    // chunk local position (offset is appled with instance transformation)
+    // chunk local position (offset is applied with instance transformation)
     let position = vec3<f32>(
-        f32(id.x) * params.map_scale,
+        f32(vertex.x) * params.map_scale,
         h * params.world_height,
-        f32(id.y) * params.map_scale,
+        f32(vertex.y) * params.map_scale,
     );
-    let uv = vec2<f32>(f32(id.x), f32(id.y)) / vec2<f32>(f32(grid.x), f32(grid.y));
+    let uv = vec2<f32>(f32(vertex.x), f32(vertex.y)) / vec2<f32>(f32(grid.x), f32(grid.y));
 
-    write_vertex(id.y * grid.x + id.x, position, normal, uv, height_to_color(h));
+    write_vertex(
+        u32(vertex.y) * u32(grid.x) + u32(vertex.x),
+        position,
+        normal,
+        uv,
+        height_to_color(h),
+    );
 }

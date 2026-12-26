@@ -66,8 +66,15 @@ impl Map {
     pub fn advance_chunk_generation(
         &mut self,
     ) -> (wgpu::CommandEncoder, Option<(wgpu::Buffer, i32, i32)>) {
-        self.terrain_generator
-            .advance_chunk_generation(&mut self.chunk_map, self.random_seed)
+        let (encoder, maybe_buffer) = self
+            .terrain_generator
+            .advance_chunk_generation(&mut self.chunk_map, self.random_seed);
+        if let Some((buffer, x, y)) = &maybe_buffer
+            && let Some(chunk) = self.chunk_map.get_mut(&(*x, *y))
+        {
+            chunk.vertex_buffer = Some(buffer.clone());
+        }
+        return (encoder, maybe_buffer);
     }
 
     /// Adds object attrib to a chunk

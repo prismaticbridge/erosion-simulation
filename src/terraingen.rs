@@ -18,13 +18,6 @@ use crate::{
 const WORKGROUP_SIZE: u32 = 16;
 pub const EROSION_REGION_SIZE: usize = CHUNK_SIZE + PAD_SIZE * 2;
 
-struct RegionDesc {
-    chunk_offset: (i32, i32),
-    src_origin: (usize, usize),
-    dst_origin: (usize, usize),
-    size: (usize, usize),
-}
-
 fn copy_region(
     encoder: &mut wgpu::CommandEncoder,
     src_texture: &wgpu::Texture,
@@ -210,6 +203,17 @@ fn get_writeback_chunk_copy_dimensions(region: i32) -> (usize, usize, usize) {
     };
 
     return (src, dst, size);
+}
+
+/// Get the starting vertex and vertex count along one axis for regenerating the
+/// part of an adjacent chunk mesh affected by writeback.
+fn get_adjacent_mesh_update_dimensions(region: i32) -> (usize, usize) {
+    let (_, dst, size) = get_writeback_chunk_copy_dimensions(region);
+    // A vertex reads heightmap texels `v..=v + 2` (its center plus both neighbors
+    // for the normal), while changed texels are `dst..dst + size`.
+    let start = dst.saturating_sub(2);
+    let end = (dst + size - 1).min(CHUNK_SIZE) + 1;
+    return (start, end - start);
 }
 
 fn read_to_buffer(
@@ -997,6 +1001,17 @@ impl TerrainGenContext {
                             },
                             count: None,
                         },
+                        // 3: pixel offset as a uniform
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
@@ -1167,13 +1182,6 @@ impl TerrainGenContext {
         seed: u32,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        if let Some(chunk) = chunks.get(&(x, y)) {
-            // will be removed eventually, but this means generate_chunk was called on a chunk it shouldn't've been called on
-            if chunk.is_eroded {
-                panic!("Chunk already eroded!!! Error!!")
-            }
-        }
-
         let gen_heightmap = self.heightmap_textures[0].clone();
 
         // copy borders from surrounding chunks
@@ -1314,6 +1322,15 @@ impl TerrainGenContext {
             mapped_at_creation: false,
         });
 
+        let offset_buffer = self
+            .gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("offsets buffer"),
+                contents: bytemuck::cast_slice(&[0, 0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
         let bind_group = self
             .gpu
             .device
@@ -1332,6 +1349,10 @@ impl TerrainGenContext {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: vertex_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: offset_buffer.as_entire_binding(),
                     },
                 ],
             });
@@ -1380,18 +1401,82 @@ impl TerrainGenContext {
         );
         self.record_writeback(x, y, chunks, heightmap_index, &mut encoder);
 
-        let vertex_buffer = {
-            let chunk = chunks
-                .get(&(x, y))
-                .expect("target chunk missing after generation");
-            self.record_mesh_generation(chunk, &mut encoder)
-        };
+        let chunk = chunks
+            .get_mut(&(x, y))
+            .expect("target chunk missing after generation");
+        let vertex_buffer = self.record_mesh_generation(chunk, &mut encoder);
+        chunk.vertex_buffer = Some(vertex_buffer.clone());
         self.state = ChunkGenerationState::Idle;
         (encoder, vertex_buffer)
     }
 
     pub fn enqueue_chunk_generation(&mut self, x: i32, y: i32) {
         self.chunk_generations_queue.push_back((x, y));
+    }
+
+    fn update_adjacent_chunk_mesh(
+        &self,
+        chunk: &Chunk,
+        offset_x: i32,
+        offset_y: i32,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let (start_x, size_x) = get_adjacent_mesh_update_dimensions(offset_x);
+        let (start_y, size_y) = get_adjacent_mesh_update_dimensions(offset_y);
+        let Some(vb) = chunk.vertex_buffer.as_ref() else {
+            panic!(
+                "Trying to update the mesh for offset {offset_x}, {offset_y} but the mesh does not exist"
+            );
+        };
+        let offset_buffer = self
+            .gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("offsets buffer"),
+                contents: bytemuck::cast_slice(&[start_x as i32, start_y as i32]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let bind_group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("update mesh bind group"),
+                layout: &self.mesh_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &chunk
+                                .heightmap
+                                .create_view(&wgpu::TextureViewDescriptor::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.mesh_params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: vb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: offset_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        let workgroups_x = (size_x as u32).div_ceil(WORKGROUP_SIZE);
+        let workgroups_y = (size_y as u32).div_ceil(WORKGROUP_SIZE);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("update adjacent mesh"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        }
     }
 
     /// Advances chunk generation by one phase: erosion setup, one batch of
@@ -1481,6 +1566,18 @@ impl TerrainGenContext {
                         .expect("target chunk missing during mesh generation");
                     self.record_mesh_generation(chunk, &mut encoder)
                 };
+                for y in -1..2 {
+                    for x in -1..2 {
+                        if x == 0 && y == 0 {
+                            continue;
+                        }
+                        if let Some(chunk) = chunks.get(&(active_x + x, active_y + y))
+                            && chunk.vertex_buffer.is_some()
+                        {
+                            self.update_adjacent_chunk_mesh(chunk, x, y, &mut encoder);
+                        }
+                    }
+                }
                 self.state = ChunkGenerationState::Idle;
                 (encoder, Some((vertex_buffer, active_x, active_y)))
             }
