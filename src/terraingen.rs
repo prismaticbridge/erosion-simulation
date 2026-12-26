@@ -25,63 +25,6 @@ struct RegionDesc {
     size: (usize, usize),
 }
 
-const REGIONS: [RegionDesc; 9] = [
-    RegionDesc {
-        chunk_offset: (-1, -1),
-        src_origin: (CHUNK_SIZE - PAD_SIZE, CHUNK_SIZE - PAD_SIZE),
-        dst_origin: (0, 0),
-        size: (PAD_SIZE, PAD_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (0, -1),
-        src_origin: (0, CHUNK_SIZE - PAD_SIZE),
-        dst_origin: (PAD_SIZE, 0),
-        size: (CHUNK_SIZE, PAD_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (1, -1),
-        src_origin: (0, CHUNK_SIZE - PAD_SIZE),
-        dst_origin: (PAD_SIZE + CHUNK_SIZE, 0),
-        size: (PAD_SIZE, PAD_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (-1, 0),
-        src_origin: (CHUNK_SIZE - PAD_SIZE, 0),
-        dst_origin: (0, PAD_SIZE),
-        size: (PAD_SIZE, CHUNK_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (0, 0),
-        src_origin: (0, 0),
-        dst_origin: (PAD_SIZE, PAD_SIZE),
-        size: (CHUNK_SIZE, CHUNK_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (1, 0),
-        src_origin: (0, 0),
-        dst_origin: (CHUNK_SIZE + PAD_SIZE, PAD_SIZE),
-        size: (PAD_SIZE, CHUNK_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (-1, 1),
-        src_origin: (CHUNK_SIZE - PAD_SIZE, 0),
-        dst_origin: (0, CHUNK_SIZE + PAD_SIZE),
-        size: (PAD_SIZE, PAD_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (0, 1),
-        src_origin: (0, 0),
-        dst_origin: (PAD_SIZE, CHUNK_SIZE + PAD_SIZE),
-        size: (CHUNK_SIZE, PAD_SIZE),
-    },
-    RegionDesc {
-        chunk_offset: (1, 1),
-        src_origin: (0, 0),
-        dst_origin: (CHUNK_SIZE + PAD_SIZE, CHUNK_SIZE + PAD_SIZE),
-        size: (PAD_SIZE, PAD_SIZE),
-    },
-];
-
 fn copy_region(
     encoder: &mut wgpu::CommandEncoder,
     src_texture: &wgpu::Texture,
@@ -223,6 +166,50 @@ pub fn get_layout_dimensions(texture: &wgpu::Texture) -> LayoutDimensions {
         height: texture.height(),
         channels,
     }
+}
+
+/// Get the dimesions for region copy from a specified chunk's heightmap to the erosion heightmap
+fn get_setup_chunk_copy_dimensions(region: i32, // either x or y
+) -> (usize, usize, usize) {
+    let src = match region {
+        -1 => CHUNK_SIZE - PAD_SIZE + 1,
+        _ => 1,
+    };
+    let dst = match region {
+        -1 => 0,
+        0 => PAD_SIZE,
+        1 => CHUNK_SIZE + PAD_SIZE,
+        _ => unreachable!(),
+    };
+    let size = match region {
+        0 => CHUNK_SIZE,
+        _ => PAD_SIZE,
+    };
+
+    return (src, dst, size);
+}
+
+/// Get the dimesions for region writeback from the erosion heightmap to specified chunk's heightmap
+fn get_writeback_chunk_copy_dimensions(region: i32) -> (usize, usize, usize) {
+    debug_assert!(region >= -1 && region <= 1);
+    let src = match region {
+        -1 => 0,
+        0 => PAD_SIZE - 1,
+        1 => CHUNK_SIZE + PAD_SIZE - 1,
+        _ => unreachable!(),
+    };
+    let dst = match region {
+        -1 => CHUNK_SIZE - PAD_SIZE + 1,
+        _ => 0,
+    };
+    let size = match region {
+        -1 => PAD_SIZE + 2,
+        0 => CHUNK_SIZE + 3,
+        1 => PAD_SIZE + 1,
+        _ => unreachable!(),
+    };
+
+    return (src, dst, size);
 }
 
 fn read_to_buffer(
@@ -1190,78 +1177,92 @@ impl TerrainGenContext {
         let gen_heightmap = self.heightmap_textures[0].clone();
 
         // copy borders from surrounding chunks
-        for region in REGIONS {
-            let (reg_x, reg_y) = region.chunk_offset;
-            let chunk = match chunks.get(&(x + reg_x, y + reg_y)) {
-                Some(c) => c,
-                None => {
-                    // if the chunk doesn't exist, generate its base heightmap, since
-                    // the partially eroded geometry needs to be written back later
-                    let mut new_heightmap = vec![0.0; CHUNK_HEIGHTMAP_SIZE * CHUNK_HEIGHTMAP_SIZE];
-                    generate_chunkable_fbm(
-                        &mut new_heightmap,
-                        (1, 1),
-                        ((1 + CHUNK_SIZE) as i32, (1 + CHUNK_SIZE) as i32),
-                        (
-                            (x + reg_x) * CHUNK_SIZE as i32 - 1,
-                            (y + reg_y) * CHUNK_SIZE as i32 - 1,
-                        ),
-                        CHUNK_HEIGHTMAP_SIZE as i32,
-                        &CONFIG,
-                        seed,
-                    );
+        for reg_y in -1..2 {
+            for reg_x in -1..2 {
+                let chunk = match chunks.get(&(x + reg_x, y + reg_y)) {
+                    Some(c) => c,
+                    None => {
+                        // if the chunk doesn't exist, generate its base heightmap, since
+                        // the partially eroded geometry needs to be written back later
+                        let mut new_heightmap =
+                            vec![0.0; CHUNK_HEIGHTMAP_SIZE * CHUNK_HEIGHTMAP_SIZE];
+                        generate_chunkable_fbm(
+                            &mut new_heightmap,
+                            (1, 1),
+                            ((1 + CHUNK_SIZE) as i32, (1 + CHUNK_SIZE) as i32),
+                            (
+                                (x + reg_x) * CHUNK_SIZE as i32 - 1,
+                                (y + reg_y) * CHUNK_SIZE as i32 - 1,
+                            ),
+                            CHUNK_HEIGHTMAP_SIZE as i32,
+                            &CONFIG,
+                            seed,
+                        );
 
-                    let heightmap = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("chunk heightmap texture"),
-                        size: wgpu::Extent3d {
-                            width: CHUNK_HEIGHTMAP_SIZE as u32,
-                            height: CHUNK_HEIGHTMAP_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::R32Float,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING
-                            | wgpu::TextureUsages::COPY_DST
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                        texture_binding_view_dimension: None,
-                    });
+                        let heightmap = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("chunk heightmap texture"),
+                            size: wgpu::Extent3d {
+                                width: CHUNK_HEIGHTMAP_SIZE as u32,
+                                height: CHUNK_HEIGHTMAP_SIZE as u32,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::R32Float,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST
+                                | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        });
 
-                    self.gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &heightmap,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(&new_heightmap),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some((CHUNK_HEIGHTMAP_SIZE * size_of::<f32>()) as u32),
-                            rows_per_image: None,
-                        },
-                        wgpu::Extent3d {
-                            width: CHUNK_HEIGHTMAP_SIZE as u32,
-                            height: CHUNK_HEIGHTMAP_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                        self.gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &heightmap,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&new_heightmap),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(
+                                    (CHUNK_HEIGHTMAP_SIZE * size_of::<f32>()) as u32,
+                                ),
+                                rows_per_image: None,
+                            },
+                            wgpu::Extent3d {
+                                width: CHUNK_HEIGHTMAP_SIZE as u32,
+                                height: CHUNK_HEIGHTMAP_SIZE as u32,
+                                depth_or_array_layers: 1,
+                            },
+                        );
 
-                    chunks.insert((x + reg_x, y + reg_y), Chunk::new(heightmap, 0));
-                    chunks.get(&(x + reg_x, y + reg_y)).unwrap()
-                }
-            };
+                        // save_heightmap(
+                        //     &heightmap,
+                        //     &format!("heightmap_{reg_x}_{reg_y}.png"),
+                        //     self.gpu.device.create_command_encoder(&Default::default()),
+                        //     &self.gpu,
+                        // );
 
-            copy_region(
-                encoder,
-                &chunk.heightmap,
-                &gen_heightmap,
-                region.src_origin,
-                region.dst_origin,
-                region.size,
-            );
+                        chunks.insert((x + reg_x, y + reg_y), Chunk::new(heightmap, 0));
+                        chunks.get(&(x + reg_x, y + reg_y)).unwrap()
+                    }
+                };
+
+                let (src_x, dst_x, size_x) = get_setup_chunk_copy_dimensions(reg_x);
+                let (src_y, dst_y, size_y) = get_setup_chunk_copy_dimensions(reg_y);
+
+                copy_region(
+                    encoder,
+                    &chunk.heightmap,
+                    &gen_heightmap,
+                    (src_x, src_y),
+                    (dst_x, dst_y),
+                    (size_x, size_y),
+                );
+            }
         }
     }
 
@@ -1275,19 +1276,22 @@ impl TerrainGenContext {
     ) {
         let final_heightmap = &self.heightmap_textures[heightmap_index];
         // since some data is from adjacent chunks, need to writeback modified data to those chunks
-        for region in REGIONS {
-            let (reg_x, reg_y) = region.chunk_offset;
-            let chunk = chunks
-                .get_mut(&(x + reg_x, y + reg_y))
-                .expect("neighbor chunk missing during writeback");
-            copy_region(
-                encoder,
-                final_heightmap,
-                &chunk.heightmap,
-                region.dst_origin,
-                region.src_origin,
-                region.size,
-            );
+        for reg_y in -1..2 {
+            for reg_x in -1..2 {
+                let chunk = chunks
+                    .get_mut(&(x + reg_x, y + reg_y))
+                    .expect("neighbor chunk missing during writeback");
+                let (src_x, dst_x, size_x) = get_writeback_chunk_copy_dimensions(reg_x);
+                let (src_y, dst_y, size_y) = get_writeback_chunk_copy_dimensions(reg_y);
+                copy_region(
+                    encoder,
+                    final_heightmap,
+                    &chunk.heightmap,
+                    (src_x, src_y),
+                    (dst_x, dst_y),
+                    (size_x, size_y),
+                );
+            }
         }
     }
 
@@ -1355,7 +1359,7 @@ impl TerrainGenContext {
         chunks: &mut HashMap<(i32, i32), Chunk>,
         seed: u32,
     ) -> (wgpu::CommandEncoder, wgpu::Buffer) {
-        assert!(
+        debug_assert!(
             matches!(self.state, ChunkGenerationState::Idle),
             "cannot generate a full chunk while another chunk is in progress"
         );

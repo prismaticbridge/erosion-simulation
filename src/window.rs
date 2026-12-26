@@ -118,18 +118,18 @@ impl ApplicationHandler for App {
                 self.update_accumulator += frame_delta;
 
                 // if render takes too long to run, we can run multiple update steps to compensate
-                let mut steps = 0;
-                while self.update_accumulator >= UPDATE_LOOP_DELAY && steps < MAX_CATCHUP_STEPS {
-                    state.game.update(&mut state.renderer);
-                    self.update_accumulator -= UPDATE_LOOP_DELAY;
-                    steps += 1;
-                }
-                if steps == MAX_CATCHUP_STEPS {
-                    self.update_accumulator = Duration::ZERO;
-                }
-                if steps > 0 {
-                    state.camera_dirty = true;
-                }
+                // let mut steps = 0;
+                // while self.update_accumulator >= UPDATE_LOOP_DELAY && steps < MAX_CATCHUP_STEPS {
+                state.game.update(&mut state.renderer);
+                //     self.update_accumulator -= UPDATE_LOOP_DELAY;
+                //     steps += 1;
+                // }
+                // if steps == MAX_CATCHUP_STEPS {
+                //     self.update_accumulator = Duration::ZERO;
+                // }
+                // if steps > 0 {
+                state.camera_dirty = true;
+                // }
 
                 // Targets created this frame should use this frame's timestamp
                 state.renderer.update_frame_timestamp();
